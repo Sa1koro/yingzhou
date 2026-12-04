@@ -1,14 +1,17 @@
 # The JVM that would run the engine and jar spiders on iPhone and iPad: OpenJDK Zero (an interpreter, no JIT,
 # nothing iOS forbids), built the way Yingxia builds it, with Yingxia's own scripts and patches. This job builds
-# it for the iOS simulator and starts Yingxia's small test app on one: the JVM boots and fetches a page over
-# HTTPS. Nothing of this is in the app yet.
+# it for the iOS simulator and starts Yingxia's small test app on one, twice: once as it is (the JVM boots and
+# fetches a page over HTTPS), once with this project's engine on the class path, started inside that JVM and
+# asked for a site's home. Nothing of this is in the app yet.
 name: iOS runtime
 
 on:
   workflow_dispatch:
   push:
     branches: [ci/ios-runtime]
-    paths: [.github/workflows/ios-runtime.yml]
+    paths:
+      - .github/workflows/ios-runtime.yml
+      - tools/ios-runtime/**
 
 permissions:
   contents: read
@@ -18,14 +21,26 @@ env:
   YINGXIA_REF: 1e6e290cfc92f037d5b9a3ec95d8489c6cabf290
   TARGET: ios-simulator
   CONF: ios-aarch64-zero-simulator
+  APP_ID: com.tvbox.yingxia.RuntimeSpike
 
 jobs:
   jvm-simulator:
-    name: OpenJDK Zero for the iOS simulator
+    name: OpenJDK Zero and the engine on the iOS simulator
     # Apple silicon: the scripts build arm64 and use an arm64 boot JDK.
     runs-on: macos-26
     timeout-minutes: 180
     steps:
+      - name: This branch (the engine's launcher for the test app)
+        uses: actions/checkout@v4
+        with:
+          path: ci
+
+      - name: The engine's sources (main)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: app
+
       - name: Yingxia's sources
         uses: actions/checkout@v4
         with:
@@ -39,16 +54,23 @@ jobs:
           xcodebuild -version
           echo "cores: $(sysctl -n hw.ncpu), $(sysctl -n machdep.cpu.brand_string)"
 
+      - name: The JVM from an earlier run
+        id: jvm
+        uses: actions/cache@v4
+        with:
+          path: |
+            yingxia/build/apple-runtime/boot-jdk
+            yingxia/build/apple-runtime/libffi-${{ env.TARGET }}-3.4.8/install
+            yingxia/build/apple-runtime/openjdk-mobile/build/${{ env.CONF }}/images/static-libs
+            yingxia/build/apple-runtime/openjdk-mobile/build/${{ env.CONF }}/jdk/modules
+          key: apple-jvm-${{ env.TARGET }}-${{ env.YINGXIA_REF }}-${{ runner.os }}-${{ runner.arch }}
+
       - name: Build the JVM (static libraries and module classes)
+        if: steps.jvm.outputs.cache-hit != 'true'
         working-directory: yingxia
         run: JOBS=$(sysctl -n hw.ncpu) Scripts/build-apple-jvm.sh "$TARGET"
 
-      - name: Build the test app
-        working-directory: yingxia
-        run: Scripts/test-apple-jvm.sh "$TARGET"
-
-      - name: Run it on a simulator
-        working-directory: yingxia
+      - name: A simulator
         run: |
           device=$(xcrun simctl list devices available -j | python3 -c '
           import json, sys
@@ -57,13 +79,59 @@ jobs:
                      for d in devices[runtime] if d["name"].startswith("iPhone")))')
           xcrun simctl boot "$device"
           xcrun simctl bootstatus "$device" -b
-          xcrun simctl install "$device" "build/apple-runtime/RuntimeSpike-$TARGET.app"
-          xcrun simctl launch "$device" com.tvbox.yingxia.RuntimeSpike
-          data=$(xcrun simctl get_app_container "$device" com.tvbox.yingxia.RuntimeSpike data)
+          echo "DEVICE=$device" >> "$GITHUB_ENV"
+
+      - name: "The JVM alone: boots and fetches a page over HTTPS"
+        working-directory: yingxia
+        run: |
+          Scripts/test-apple-jvm.sh "$TARGET"
+          xcrun simctl install "$DEVICE" "build/apple-runtime/RuntimeSpike-$TARGET.app"
+          xcrun simctl launch "$DEVICE" "$APP_ID"
+          data=$(xcrun simctl get_app_container "$DEVICE" "$APP_ID" data)
           for _ in $(seq 1 150); do [ -f "$data/Library/Caches/result.txt" ] && break; sleep 2; done
-          echo "--- jvm.log"; tail -n 60 "$data/Library/Caches/jvm.log" || true
+          echo "--- jvm.log"; tail -n 30 "$data/Library/Caches/jvm.log" || true
           echo "--- result"; cat "$data/Library/Caches/result.txt"; echo
           grep -q 'Hello from .*Zero.*HTTPS 200' "$data/Library/Caches/result.txt"
+          xcrun simctl terminate "$DEVICE" "$APP_ID" || true
+          xcrun simctl uninstall "$DEVICE" "$APP_ID"
+
+      - name: Java for building the engine
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Build the engine
+        working-directory: app/engine
+        run: |
+          ./gradlew :server:installDist --console=plain -q
+          ls server/build/install/tvbox-engine/lib | wc -l
+          du -sh server/build/install/tvbox-engine/lib
+
+      - name: "The engine in that JVM: starts and answers a site's home"
+        working-directory: yingxia
+        run: |
+          # The test app runs RuntimeSpike.run(); ours starts the engine instead of saying hello.
+          cp ../ci/tools/ios-runtime/RuntimeSpike.java Runtime/AppleRuntime/Spike/RuntimeSpike.java
+          Scripts/test-apple-jvm.sh "$TARGET"
+          app="build/apple-runtime/RuntimeSpike-$TARGET.app"
+          # Every jar in the app's host folder is on the JVM's class path.
+          mkdir -p "$app/host"
+          cp ../app/engine/server/build/install/tvbox-engine/lib/*.jar "$app/host/"
+          # All the modules the JVM build made, not only the ones the hello test needs.
+          rsync -a "build/apple-runtime/openjdk-mobile/build/$CONF/jdk/modules/" "$app/lib/modules/"
+          ls "$app/lib/modules"
+          codesign --force --sign - "$app"
+          du -sh "$app"
+          xcrun simctl install "$DEVICE" "$app"
+          xcrun simctl launch "$DEVICE" "$APP_ID"
+          data=$(xcrun simctl get_app_container "$DEVICE" "$APP_ID" data)
+          for _ in $(seq 1 200); do [ -f "$data/Library/Caches/result.txt" ] && break; sleep 2; done
+          echo "--- jvm.log (end)"; tail -n 120 "$data/Library/Caches/jvm.log" || true
+          echo "--- result"; cat "$data/Library/Caches/result.txt" || true; echo
+          # The simulator shares this machine's loopback: the engine inside the app answers from outside too.
+          echo "--- asked from outside the app"; curl -s -m 20 "http://127.0.0.1:19978/api/v1/config" | head -c 600 || true; echo
+          grep -q '^ENGINE_OK' "$data/Library/Caches/result.txt"
 
       - name: Sizes
         if: always()
