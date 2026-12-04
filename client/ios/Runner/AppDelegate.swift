@@ -15,5 +15,9 @@ import UIKit
     if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "YingzhouAppleVideo") {
       AppleVideoPlugin.register(with: registrar)
     }
+    // The engine inside the app, where the app was built with one (EmbeddedEngine.h).
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "YingzhouEngine") {
+      EmbeddedEngine.register(with: registrar.messenger())
+    }
   }
 }

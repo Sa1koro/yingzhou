@@ -1,1 +1,3 @@
 #include "Generated.xcconfig"
+// The JVM for the engine inside the app, when tools/ios-runtime/stage.sh has put one there (EmbeddedEngine.m).
+#include? "EmbeddedEngine.xcconfig"

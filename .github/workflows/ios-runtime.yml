@@ -1,8 +1,8 @@
-# The JVM that would run the engine and jar spiders on iPhone and iPad: OpenJDK Zero (an interpreter, no JIT,
-# nothing iOS forbids), built the way Yingxia builds it, with Yingxia's own scripts and patches. This job builds
-# it for the iOS simulator and starts Yingxia's small test app on one, twice: once as it is (the JVM boots and
-# fetches a page over HTTPS), once with this project's engine on the class path, started inside that JVM and
-# asked for a site's home. Nothing of this is in the app yet.
+# The engine inside the iOS app. It runs in a JVM that is linked into the app: OpenJDK Zero (an interpreter, no
+# JIT, nothing iOS forbids), built the way Yingxia builds it, with Yingxia's own scripts and patches. This job
+# builds that JVM for the iOS simulator, checks it on its own (Yingxia's small test app boots it and fetches a
+# page over HTTPS), then builds this project's app with it, starts the app on a simulator and asks the engine
+# the app started for its info, from outside the app.
 name: iOS runtime
 
 on:
@@ -12,6 +12,9 @@ on:
     paths:
       - .github/workflows/ios-runtime.yml
       - tools/ios-runtime/**
+      - client/ios/**
+      - client/lib/engine/local_engine*.dart
+      - engine/server/src/main/kotlin/tvbox/engine/server/Embedded.kt
 
 permissions:
   contents: read
@@ -21,25 +24,20 @@ env:
   YINGXIA_REF: 1e6e290cfc92f037d5b9a3ec95d8489c6cabf290
   TARGET: ios-simulator
   CONF: ios-aarch64-zero-simulator
-  APP_ID: com.tvbox.yingxia.RuntimeSpike
+  SPIKE_ID: com.tvbox.yingxia.RuntimeSpike
+  APP_ID: tvbox.next.tvboxClient
 
 jobs:
-  jvm-simulator:
-    name: OpenJDK Zero and the engine on the iOS simulator
+  app-simulator:
+    name: The app with its engine on the iOS simulator
     # Apple silicon: the scripts build arm64 and use an arm64 boot JDK.
     runs-on: macos-26
     timeout-minutes: 180
     steps:
-      - name: This branch (the engine's launcher for the test app)
+      - name: This project
         uses: actions/checkout@v4
         with:
-          path: ci
-
-      - name: The engine's sources (main)
-        uses: actions/checkout@v4
-        with:
-          ref: main
-          path: app
+          persist-credentials: false
 
       - name: Yingxia's sources
         uses: actions/checkout@v4
@@ -47,6 +45,7 @@ jobs:
           repository: jo32/tvbox-silicon
           ref: ${{ env.YINGXIA_REF }}
           path: yingxia
+          persist-credentials: false
 
       - name: Tools
         run: |
@@ -86,14 +85,14 @@ jobs:
         run: |
           Scripts/test-apple-jvm.sh "$TARGET"
           xcrun simctl install "$DEVICE" "build/apple-runtime/RuntimeSpike-$TARGET.app"
-          xcrun simctl launch "$DEVICE" "$APP_ID"
-          data=$(xcrun simctl get_app_container "$DEVICE" "$APP_ID" data)
+          xcrun simctl launch "$DEVICE" "$SPIKE_ID"
+          data=$(xcrun simctl get_app_container "$DEVICE" "$SPIKE_ID" data)
           for _ in $(seq 1 150); do [ -f "$data/Library/Caches/result.txt" ] && break; sleep 2; done
           echo "--- jvm.log"; tail -n 30 "$data/Library/Caches/jvm.log" || true
           echo "--- result"; cat "$data/Library/Caches/result.txt"; echo
           grep -q 'Hello from .*Zero.*HTTPS 200' "$data/Library/Caches/result.txt"
-          xcrun simctl terminate "$DEVICE" "$APP_ID" || true
-          xcrun simctl uninstall "$DEVICE" "$APP_ID"
+          xcrun simctl terminate "$DEVICE" "$SPIKE_ID" || true
+          xcrun simctl uninstall "$DEVICE" "$SPIKE_ID"
 
       - name: Java for building the engine
         uses: actions/setup-java@v4
@@ -102,50 +101,65 @@ jobs:
           java-version: "21"
 
       - name: Build the engine
-        working-directory: app/engine
+        working-directory: engine
         run: |
           ./gradlew :server:installDist --console=plain -q
           ls server/build/install/tvbox-engine/lib | wc -l
           du -sh server/build/install/tvbox-engine/lib
 
-      - name: "The engine in that JVM: starts and answers a site's home"
-        working-directory: yingxia
+      - name: Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.50.0
+          cache: true
+
+      - name: Build the app with the JVM linked in
+        working-directory: client
         run: |
-          # The test app runs RuntimeSpike.run(); ours starts the engine instead of saying hello.
-          cp ../ci/tools/ios-runtime/RuntimeSpike.java Runtime/AppleRuntime/Spike/RuntimeSpike.java
-          Scripts/test-apple-jvm.sh "$TARGET"
-          app="build/apple-runtime/RuntimeSpike-$TARGET.app"
-          # Every jar in the app's host folder is on the JVM's class path.
-          mkdir -p "$app/host"
-          cp ../app/engine/server/build/install/tvbox-engine/lib/*.jar "$app/host/"
-          # All the modules the JVM build made, not only the ones the hello test needs.
-          rsync -a "build/apple-runtime/openjdk-mobile/build/$CONF/jdk/modules/" "$app/lib/modules/"
-          ls "$app/lib/modules"
-          codesign --force --sign - "$app"
-          du -sh "$app"
-          xcrun simctl install "$DEVICE" "$app"
+          ../tools/ios-runtime/stage.sh flags ../yingxia
+          cat ios/Flutter/EmbeddedEngine.xcconfig
+          flutter pub get --enforce-lockfile
+          flutter build ios --simulator --debug --no-pub
+          ../tools/ios-runtime/stage.sh embed ../yingxia build/ios/iphonesimulator/Runner.app ../engine/server/build/install/tvbox-engine/lib
+          du -sh build/ios/iphonesimulator/Runner.app
+
+      - name: "The app starts its engine: asked from outside the app"
+        working-directory: client
+        run: |
+          xcrun simctl install "$DEVICE" build/ios/iphonesimulator/Runner.app
           xcrun simctl launch "$DEVICE" "$APP_ID"
           data=$(xcrun simctl get_app_container "$DEVICE" "$APP_ID" data)
-          for _ in $(seq 1 200); do [ -f "$data/Library/Caches/result.txt" ] && break; sleep 2; done
-          echo "--- jvm.log (end)"; tail -n 120 "$data/Library/Caches/jvm.log" || true
-          echo "--- result"; cat "$data/Library/Caches/result.txt" || true; echo
-          # The simulator shares this machine's loopback: the engine inside the app answers from outside too.
-          echo "--- asked from outside the app"; curl -s -m 20 "http://127.0.0.1:19978/api/v1/config" | head -c 600 || true; echo
-          grep -q '^ENGINE_OK' "$data/Library/Caches/result.txt"
+          # The simulator shares this machine's loopback: the engine inside the app answers here too.
+          for second in $(seq 1 120); do
+            if curl -s -m 2 "http://127.0.0.1:9978/api/v1/info" > info.json && [ -s info.json ]; then echo "engine up after ${second}s"; break; fi
+            sleep 1
+          done
+          echo "--- info"; cat info.json; echo
+          echo "--- subscriptions"; curl -s -m 10 "http://127.0.0.1:9978/api/v1/subscriptions" | head -c 300; echo
+          echo "--- engine.log"; tail -n 60 "$data/Library/Caches/engine.log" || true
+          sleep 8
+          xcrun simctl io "$DEVICE" screenshot "$RUNNER_TEMP/app.png" || true
+          grep -q '"name":"tvbox-engine"' info.json
+
+      - name: What the app logged
+        if: always()
+        run: |
+          xcrun simctl spawn "$DEVICE" log show --last 5m --predicate 'process == "Runner"' --style compact 2>/dev/null | grep -iE "embedded engine|jvm|jni|flutter|error|exception|crash|signal" | tail -n 80 || true
+          ls ~/Library/Logs/DiagnosticReports 2>/dev/null | tail -n 5 || true
 
       - name: Sizes
         if: always()
-        working-directory: yingxia
         run: |
-          du -sh "build/apple-runtime/openjdk-mobile/build/$CONF/images/static-libs/lib" || true
-          ls -lh "build/apple-runtime/openjdk-mobile/build/$CONF/images/static-libs/lib/zero" || true
-          du -sh "build/apple-runtime/openjdk-mobile/build/$CONF/jdk/modules" "build/apple-runtime/RuntimeSpike-$TARGET.app" || true
+          du -sh "yingxia/build/apple-runtime/openjdk-mobile/build/$CONF/images/static-libs/lib" || true
+          ls -lh "yingxia/build/apple-runtime/openjdk-mobile/build/$CONF/images/static-libs/lib/zero" || true
+          du -sh "yingxia/build/apple-runtime/openjdk-mobile/build/$CONF/jdk/modules" client/build/ios/iphonesimulator/Runner.app client/build/ios/iphonesimulator/Runner.app/engine || true
 
-      - name: Keep the static libraries
+      - name: Keep a picture of the app
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: openjdk-zero-ios-simulator
-          path: |
-            yingxia/build/apple-runtime/openjdk-mobile/build/${{ env.CONF }}/images/static-libs/lib
-            yingxia/build/apple-runtime/libffi-${{ env.TARGET }}-3.4.8/install
+          name: app-on-simulator
+          path: ${{ runner.temp }}/app.png
+          if-no-files-found: ignore
           retention-days: 14

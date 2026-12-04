@@ -2,10 +2,58 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
+
 import '../diagnostics/diagnostics.dart';
 import 'local_engine.dart';
 
-LocalEngine? createLocalEngine() => Platform.isWindows || Platform.isMacOS || Platform.isLinux ? DesktopEngine() : null;
+LocalEngine? createLocalEngine() => Platform.isWindows || Platform.isMacOS || Platform.isLinux
+    ? DesktopEngine()
+    : Platform.isIOS
+        ? IosEngine()
+        : null;
+
+/// The engine inside the iOS app (`ios/Runner/EmbeddedEngine.m`): a JVM linked into the app runs it, and the
+/// `yingzhou/engine` channel starts it. It lives as long as the app. An app built without that JVM answers that it
+/// has no engine, and the user connects to one on another device as before.
+class IosEngine implements LocalEngine {
+  IosEngine({MethodChannel? channel}) : _channel = channel ?? const MethodChannel('yingzhou/engine');
+
+  final MethodChannel _channel;
+  final _notes = <String>[];
+  String? _log;
+
+  /// What the engine printed last (its log file), after anything that kept it from starting.
+  @override
+  List<String> get recentOutput {
+    final log = _log;
+    if (log == null) return List.unmodifiable(_notes);
+    try {
+      final lines = File(log).readAsLinesSync();
+      return [..._notes, ...lines.skip(lines.length > 20 ? lines.length - 20 : 0)];
+    } on FileSystemException {
+      return List.unmodifiable(_notes);
+    }
+  }
+
+  @override
+  Future<bool> start(int port) async {
+    try {
+      final answer = await _channel.invokeMapMethod<String, Object?>('start', {'port': port});
+      _log = answer?['log'] as String?;
+      if (answer?['started'] == true) return true;
+      _notes.add(answer?['reason'] as String? ?? '内置引擎没有启动');
+    } on PlatformException catch (e) {
+      _notes.add(e.message ?? e.code);
+    } on MissingPluginException {
+      _notes.add('这个安装包没有内置引擎');
+    }
+    return false;
+  }
+
+  @override
+  void stop() {}
+}
 
 /// Runs `tvbox.engine.server.MainKt` from the engine bundled next to the app:
 ///
