@@ -239,7 +239,7 @@ tools/package-desktop.sh
 
 ### Windows 安装程序
 
-`tools/installer/windows.iss`（Inno Setup）把 Release 目录整个装进去，版本号取自 `yingzhou.exe`（即 `client/pubspec.yaml` 的 `version`）。打包脚本会自动调用；Release 目录备好后也可以单独运行 `iscc tools\installer\windows.iss`，编译输出在 `dist/installer.log`。
+`tools/installer/windows.iss`（Inno Setup）把 Release 目录整个装进去。安装器显示 `client/pubspec.yaml` 中的发行版本，例如 `0.4.34`。从构建 14 起，客户端和安装器的 Windows 固定文件版本使用 `1.0.<构建号高 16 位>.<低 16 位>`，本次为 `1.0.0.14`，方便系统识别升级。打包脚本会自动调用；Release 目录备好后也可以单独运行 `iscc tools\installer\windows.iss`，编译输出在 `dist/installer.log`。
 
 - **每用户安装**，不要管理员权限，默认装到 `%LOCALAPPDATA%\Programs\Yingzhou`；命令行加 `/ALLUSERS` 才装到 Program Files。
 - **`AppId` 不能改**：升级和卸载靠它找到已装的那一份。
@@ -259,7 +259,7 @@ tools/package-desktop.sh
 - **Flutter 部分**：`flutter build linux --release` 出 `client/build/linux/x64/release/bundle`。可执行文件 `yingzhou`，GTK 应用 ID `io.github.sa1koro.yingzhou`（`client/linux/CMakeLists.txt`），窗口标题"映舟"和窗口图标在 `client/linux/runner/my_application.cc`。CMake 安装步骤顺带把 `client/linux/icons/`（hicolor 图标，`render-icons.mjs` 生成）和 `client/linux/io.github.sa1koro.yingzhou.desktop` 放进 bundle 的 `share/`。
 - **mimalloc**：按 media_kit 的建议，可执行文件静态链接 mimalloc 代替 glibc 的 malloc（libmpv 下 glibc 的堆只涨不缩）。目标文件由 media_kit_libs_linux 构建时从 GitHub 下载 mimalloc 源码编出（校验 MD5）。
 - **tar.gz**：bundle 加上 `engine/lib`、`engine/jre`、许可证和 `install-desktop-entry.sh`（源文件 `tools/installer/linux-desktop-entry.sh`，给当前用户加菜单项，`Exec` 指向解压目录）。客户端在可执行文件旁边找 `engine/`（`local_engine_io.dart`，用的是解析过符号链接的真实路径）。
-- **deb**：整个 bundle 放在 `/opt/yingzhou`，`/usr/bin/yingzhou` 是指向它的链接，`.desktop` 和图标装到 `/usr/share`。图标缓存和菜单由 dpkg 的触发器刷新，包里没有维护脚本。`Depends` 由 `dpkg-shlibdeps` 从 bundle 里所有 ELF 文件（包括 JRE 的）算出来；`Recommends: fonts-noto-cjk`；浏览器和 `avahi-daemon` 只放在 `Suggests`（装不装由用户定）。版本号取 `client/pubspec.yaml` 的 `version`（去掉 `+` 后面的构建号）。
+- **deb**：整个 bundle 放在 `/opt/yingzhou`，`/usr/bin/yingzhou` 是指向它的链接，`.desktop` 和图标装到 `/usr/share`。图标缓存和菜单由 dpkg 的触发器刷新，包里没有维护脚本。`Depends` 由 `dpkg-shlibdeps` 从 bundle 里所有 ELF 文件（包括 JRE 的）算出来；`Recommends: fonts-noto-cjk`；浏览器和 `avahi-daemon` 只放在 `Suggests`（装不装由用户定）。从构建 14 起，Debian 包版本为 `构建号+发行版本`，例如 `14+0.4.34`。这样 `apt` 会把它识别为旧包 `0.4.146825098` 的升级，之后按递增的构建号排序。
 - 打包前检查 `ldd yingzhou` 没有 "not found"；机器上没有 `dpkg-deb` / `dpkg-shlibdeps`（非 Debian 系）时只出 tar.gz。
 
 查看一个 deb：`dpkg-deb --info dist/yingzhou-linux-x64.deb`、`dpkg-deb --contents …`。
@@ -270,7 +270,8 @@ CI 的 `linux` 作业打完包后：用 apt 装上 deb（检验依赖能解析�
 
 应用的「检查更新」（`client/lib/update/`）读的是滚动预发布版 `channel` 上的 `latest.json`：`https://github.com/Sa1koro/yingzhou/releases/download/channel/latest.json`。它是普通的下载地址，不走 GitHub API（没有频率限制，加速代理也能转发），也不依赖 `/releases/latest`（所有版本都是预发布版，那个地址找不到它们）。
 
-- `desktop.yml` 的 release 任务在发布 `v*` 之后生成它：`version`（标签去掉 `v`）、`tag`、`date`、`notes`（`CHANGELOG.md` 里 `## v<版本>` 那一节）、`page`、`download`（这个版本安装包所在的目录地址）和 `assets`（按平台：`windows-x64` 安装程序、`windows-x64-zip`、`macos-arm64`、`android-arm64-v8a` / `armeabi-v7a` / `x86_64`，Linux 包以 `linux` 开头，各带 `name` 和 `size`），用 `gh release upload channel latest.json --clobber` 覆盖。`channel` 不存在时先建（预发布版，标签指向这次的提交）。
+- `desktop.yml` 按打包结果生成包含 `version`、`tag`、`date`、`notes`、`page`、`download` 和 `assets` 的 UTF-8 清单。每个资产记录 `name`、`size` 和 `sha256`。`tools/sign-update.mjs` 用 Actions 密钥 `UPDATE_MANIFEST_ED25519`（PKCS#8 PEM）签署清单的原始字节，并核对客户端内置公钥 `client/assets/update-ed25519.hex`。发布任务先校验签名，再发布安装包和滚动通道。
+- `latest.json` 的 `signed` 和 `signature` 都是 Base64。新客户端先验证 Ed25519 签名，再读取 `signed` 中的字段并校验下载包的 SHA-256。外层保留旧字段，供老版本升级使用。轮换密钥前须先向已安装客户端分发新的信任公钥。
 - **版本号要一致**：`client/pubspec.yaml` 的 `version`（不含 `+构建号`）必须等于标签去掉 `v`，否则这一步报错、`latest.json` 不动——不然装了这一版的人会一直被提示"更新"到它自己。应用里的版本号是 `lib/update/release_info.dart` 的 `appVersion`，`test/update_test.dart` 检查它和 pubspec 一致，所以改版本号时两处一起改。
 - 重新跑一个旧标签的 release 任务不会把通道退回旧版本（已公布的版本更新时跳过）。
 - 某个平台的构建失败时 `assets` 里就没有它，那个平台的用户会看到"这次没有适合这台设备的安装包"；补跑成功后 release 任务重跑，`latest.json` 会补上。

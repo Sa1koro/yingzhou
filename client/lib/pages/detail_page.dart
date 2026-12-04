@@ -5,14 +5,21 @@ import 'package:material_ui/material_ui.dart';
 
 import '../app_state.dart';
 import '../engine/downloads.dart';
+import '../engine/episode_names.dart';
 import '../engine/library_models.dart';
+import '../engine/line_probe.dart';
 import '../engine/source_finder.dart';
 import '../engine/vod_models.dart';
+import '../playback_preferences.dart';
 import '../ui/common.dart';
 import '../ui/device_form.dart';
+import '../ui/episode_buttons.dart';
+import '../ui/line_probe_view.dart';
 import '../ui/tv/tv_focus.dart';
 import 'browse_page.dart' show FolderPage, errorText;
 import 'download_sheet.dart';
+import 'line_probe_settings.dart';
+import 'playback_options.dart';
 import 'player_page.dart';
 
 void openDetail(BuildContext context, VodCard vod) {
@@ -25,10 +32,14 @@ void openDetail(BuildContext context, VodCard vod) {
 }
 
 class DetailPage extends StatefulWidget {
-  const DetailPage({super.key, required this.preview});
+  const DetailPage({super.key, required this.preview, this.resume = false});
 
   /// What we already know from the poster wall; shown while the detail loads.
   final VodCard preview;
+
+  /// Carry on where the title stopped as soon as it has loaded (继续播放 on simple mode's 首页); back from the player
+  /// is this page, with its episodes.
+  final bool resume;
 
   @override
   State<DetailPage> createState() => _DetailPageState();
@@ -61,6 +72,9 @@ class _DetailPageState extends State<DetailPage> {
 
   int _line = 0;
   bool _expanded = false;
+
+  /// [DetailPage.resume] has been acted on: playback starts by itself once only.
+  bool _resumed = false;
   HistoryEntry? _history;
   bool _favorite = false;
   bool _lineFromHistory = false;
@@ -68,9 +82,24 @@ class _DetailPageState extends State<DetailPage> {
   /// The engine's downloads, for marking the episodes that are downloaded or under way.
   late final DownloadsWatcher _downloads = DownloadsWatcher(AppScope.read(context).client)..addListener(_downloadsChanged);
 
+  /// The line probe (线路体检): what it finds is shared with the player through [LineProbes]. [_probing] is the
+  /// probe this page started, stopped if the page closes before it is done; [_probedKey] the episode it was asked
+  /// for on its own (「打开详情时先测线路」).
+  late final LineProbes _probes;
+  LineProbeRun? _probing;
+  String? _probedKey;
+
+  /// The history of what is on screen has been asked for (answered or not): the probe waits for it, since it says
+  /// which episode 播放 will play.
+  bool _libraryDone = false;
+
+  /// The user picked a line on this page: 播放 uses it, whatever the probe says.
+  bool _lineChosen = false;
+
   @override
   void initState() {
     super.initState();
+    _probes = AppScope.read(context).lineProbes..addListener(_probesChanged);
     _start();
     _loadLibrary();
     _downloads.start();
@@ -81,7 +110,14 @@ class _DetailPageState extends State<DetailPage> {
     _gen++;
     _finder?.dispose();
     _downloads.dispose();
+    _probes
+      ..removeListener(_probesChanged)
+      ..release(_probing);
     super.dispose();
+  }
+
+  void _probesChanged() {
+    if (mounted) setState(() {});
   }
 
   void _downloadsChanged() {
@@ -203,6 +239,9 @@ class _DetailPageState extends State<DetailPage> {
     _lineFromHistory = false;
     _history = null;
     _favorite = false;
+    _libraryDone = false;
+    _probedKey = null;
+    _lineChosen = false;
   }
 
   /// The user picked [card] in 换一个: it is loaded as it is, and stays even without lines.
@@ -214,6 +253,9 @@ class _DetailPageState extends State<DetailPage> {
       _d = null;
       _line = 0;
       _lineFromHistory = false;
+      _lineChosen = false;
+      _libraryDone = false;
+      _probedKey = null;
       _history = null;
       _favorite = false;
       _loading = true;
@@ -247,9 +289,11 @@ class _DetailPageState extends State<DetailPage> {
       setState(() {
         _history = results[0] as HistoryEntry?;
         _favorite = results[1] as bool;
+        _libraryDone = true;
       });
     } catch (_) {
       // Library is a nice-to-have on this page; browsing still works without it.
+      if (mounted && site == _shown.site && id == _shown.id) setState(() => _libraryDone = true);
     }
   }
 
@@ -268,14 +312,34 @@ class _DetailPageState extends State<DetailPage> {
     }
   }
 
-  Future<void> _play(VodDetail detail, int line, int episode, {Duration? start}) async {
+  Future<void> _choosePlayer(VodDetail detail) async {
+    final choice = await showPlaybackOptions(context, initial: PlaybackPreferences.load(AppScope.read(context).settings));
+    if (!mounted || choice == null || !identical(_d, detail)) return;
+    final target = _playTarget(detail);
+    if (target == null) return;
+    await _play(detail, target.$1, target.$2, start: _resumePoint(detail)?.$3, choice: choice);
+  }
+
+  Future<void> _play(VodDetail detail, int line, int episode, {Duration? start, PlaybackChoice? choice}) async {
+    // The line the probe found best, unless the user picked one here; then the probe of the episode played, if it
+    // was not probed yet (「打开详情时先测线路」 off): the player takes its answers as they come.
+    if (!_lineChosen) (line, episode) = _bestLine(detail, line, episode);
+    _probeLines(detail, line, episode);
     // When every line fails, the player may look for the title on other sites (not for drives, and not for a source
     // the user chose or a site that is not `changeable`).
     final sources = detail.site.startsWith('drive:')
         ? null
         : PlayerSources(finder: _ensureFinder(), auto: !_picked && _changeable(detail.site), onSwitched: _switchedInPlayer);
     await Navigator.of(context).push(MaterialPageRoute<void>(
-      builder: (_) => PlayerPage(detail: detail, line: line, episode: episode, startPosition: start, sources: sources),
+      builder: (_) => PlayerPage(
+        detail: detail,
+        line: line,
+        episode: episode,
+        startPosition: start,
+        sources: sources,
+        playbackOptions: choice?.options,
+        openExternal: choice?.external ?? false,
+      ),
     ));
     if (mounted) _loadLibrary();
   }
@@ -305,6 +369,49 @@ class _DetailPageState extends State<DetailPage> {
     if (picked != null && mounted && !(picked.site == _shown.site && picked.id == _shown.id)) _pick(picked);
   }
 
+  /// The probe of [line] / [episode] on every line of [d] that has it, unless there is a fresh one ([again] asks
+  /// anew). A probe this page had under way for another episode stops.
+  LineProbeRun? _probeLines(VodDetail d, int line, int episode, {bool again = false}) {
+    final state = AppScope.read(context);
+    if (!state.connected) return null;
+    final run = _probes.probe(state.client, d, line: line, episode: episode, direct: state.fetchDirect, again: again);
+    if (run != null && run.running && !identical(run, _probing)) {
+      _probes.release(_probing);
+      _probing = run;
+    }
+    return run;
+  }
+
+  /// The probe of what 播放 would play; null before there is one.
+  LineProbeRun? _shownProbe(VodDetail d) {
+    final state = AppScope.read(context);
+    final target = _playTarget(d);
+    return target == null || !state.connected ? null : _probes.find(state.client, d, target.$1, target.$2);
+  }
+
+  /// The episode 播放 would play: where the history says, else the first one of the line on screen.
+  (int, int)? _playTarget(VodDetail d) {
+    final resume = _resumePoint(d);
+    if (resume != null) return (resume.$1, resume.$2);
+    if (d.lines.isEmpty) return null;
+    final line = _line.clamp(0, d.lines.length - 1);
+    return d.lines[line].episodes.isEmpty ? null : (line, 0);
+  }
+
+  /// [episode] of [line], or the same episode on the line the probe found best ([choosePlayLine]): the one watched
+  /// last time if it plays, else the best picture a line is fast enough for. Unchanged while there is no answer.
+  (int, int) _bestLine(VodDetail d, int line, int episode) {
+    final state = AppScope.read(context);
+    final run = state.connected ? _probes.find(state.client, d, line, episode) : null;
+    if (run == null) return (line, episode);
+    final h = _history;
+    final last = h == null ? -1 : d.lines.indexWhere((l) => l.name == h.line);
+    final pick = choosePlayLine(run.results, lastWatched: last < 0 ? null : last, fallback: line, candidates: run.asked);
+    if (pick == line) return (line, episode);
+    final at = d.lines[pick].findEpisode(index: episode, name: d.lines[line].episodes[episode].name);
+    return at == null ? (line, episode) : (pick, at);
+  }
+
   /// Where the history says we were: (line, episode, position), matched by line name and episode id.
   (int, int, Duration)? _resumePoint(VodDetail d) {
     final h = _history;
@@ -330,7 +437,8 @@ class _DetailPageState extends State<DetailPage> {
         backgroundColor: Colors.transparent,
         actions: [
           // The engine keeps details for a while; this asks the site again (new episodes, repaired lines).
-          IconButton(key: const Key('detail-refresh'), tooltip: '刷新（重新向站点获取）', icon: const Icon(Icons.refresh), onPressed: () => setState(() => _start(refresh: true))),
+          if (!state.userMode.simple)
+            IconButton(key: const Key('detail-refresh'), tooltip: '刷新（重新向站点获取）', icon: const Icon(Icons.refresh), onPressed: () => setState(() => _start(refresh: true))),
           const SizedBox(width: 8),
         ],
       ),
@@ -475,15 +583,38 @@ class _DetailPageState extends State<DetailPage> {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final wide = MediaQuery.sizeOf(context).width >= 720;
+    final mode = AppScope.of(context).userMode;
+    final simple = mode.simple;
     final resume = _resumePoint(d);
+    if (widget.resume && !_resumed && resume != null) {
+      _resumed = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _play(d, resume.$1, resume.$2, start: resume.$3);
+      });
+    }
     if (resume != null && !_lineFromHistory) {
       // Start on the line the user watched last time.
       _lineFromHistory = true;
       _line = resume.$1;
     }
+    // The probe of the episode 播放 would play, once the history has said which it is (on a phone only when the
+    // user wants it: there it waits for 播放).
+    final target = _libraryDone ? _playTarget(d) : null;
+    if (target != null && LineProbeSettings.onDetail(context)) {
+      final key = LineProbes.episodeKey(d, target.$1, target.$2);
+      if (key != _probedKey) {
+        _probedKey = key;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && identical(_d, d)) _probeLines(d, target.$1, target.$2);
+        });
+      }
+    }
+    final probe = _shownProbe(d);
+    final wording = probeWording(mode.mode);
     final line = d.lines.isEmpty ? null : d.lines[_line.clamp(0, d.lines.length - 1)];
     // Some episode of this line is downloaded or under way: every episode button keeps room for its mark.
     final marked = line != null && line.episodes.any((e) => _downloads.find(d.site, line.name, e.id) != null);
+    final naming = line == null ? EpisodeNaming.empty : EpisodeNaming.of(d.lines, d.lines.indexOf(line), title: d.name);
     final meta = [d.year, d.area, d.type, d.remarks].where((s) => s.isNotEmpty).join(' · ');
 
     final poster = ClipRRect(
@@ -518,7 +649,7 @@ class _DetailPageState extends State<DetailPage> {
                   key: const Key('detail-play'),
                   onPressed: () => _play(d, resume.$1, resume.$2, start: resume.$3),
                   icon: const Icon(Icons.play_arrow_rounded),
-                  label: Text('继续播放 ${d.lines[resume.$1].episodes[resume.$2].name}  ${_fmt(resume.$3)}'),
+                  label: Text('继续播放 ${EpisodeNaming.brief(EpisodeNaming.clean(d.lines[resume.$1].episodes[resume.$2].name), columns: 24)}  ${_fmt(resume.$3)}'),
                   style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16)),
                 ),
               )
@@ -547,8 +678,15 @@ class _DetailPageState extends State<DetailPage> {
             ),
             // Not for drive folders: their files are the user's own already, and the engine's download queue
             // resolves episodes through the sites, which drives are not.
-            if (_downloads.available == true && line != null && !d.site.startsWith('drive:'))
+            if (!simple && _downloads.available == true && line != null && !d.site.startsWith('drive:'))
               DownloadButton(detail: d, line: _line, watcher: _downloads, episode: resume != null && resume.$1 == _line ? resume.$2 : 0),
+            if (_playTarget(d) != null)
+              OutlinedButton.icon(
+                key: const Key('detail-playback-options'),
+                onPressed: () => _choosePlayer(d),
+                icon: const Icon(Icons.video_settings_rounded),
+                label: const Text('选择播放器'),
+              ),
           ],
         ),
       ],
@@ -582,45 +720,73 @@ class _DetailPageState extends State<DetailPage> {
               ),
             ),
           ],
+          if (mode.developer) _DevInfo(detail: d, line: line, runtime: AppScope.of(context).siteInfo(d.site)?.runtime.name ?? ''),
           if (d.lines.isNotEmpty) ...[
             const SizedBox(height: 28),
-            Text('线路', style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
-            const SizedBox(height: 10),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
+            // The line is the user's to choose in every mode. Simple mode numbers the lines (what the sites call
+            // them means little) and leaves the row out when there is only one.
+            if (!simple || d.lines.length > 1) ...[
+              Text('线路', style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  for (var i = 0; i < d.lines.length; i++)
+                    ChoiceChip(
+                      key: Key('detail-line-$i'),
+                      label: _lineLabel(d.lines, i, simple, probe?.of(i), wording),
+                      selected: i == _line,
+                      onSelected: (_) => setState(() {
+                        _line = i;
+                        _lineChosen = true;
+                      }),
+                    ),
+                  ?_probeAction(d, probe),
+                ],
+              ),
+              const SizedBox(height: 22),
+            ],
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.baseline,
+              textBaseline: TextBaseline.alphabetic,
               children: [
-                for (var i = 0; i < d.lines.length; i++)
-                  ChoiceChip(
-                    label: Text('${d.lines[i].name}  ${d.lines[i].episodes.length}'),
-                    selected: i == _line,
-                    onSelected: (_) => setState(() => _line = i),
+                Text('选集', style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
+                const SizedBox(width: 10),
+                Flexible(
+                  child: Text(
+                    [if (line!.episodes.length > 1) '共 ${line.episodes.length} 集', if (d.remarks.isNotEmpty) d.remarks].join(' · '),
+                    key: const Key('detail-episodes-note'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 13),
                   ),
+                ),
               ],
             ),
-            const SizedBox(height: 22),
-            Text('选集', style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
+            ..._namingNote(d, naming, scheme),
             const SizedBox(height: 10),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                for (var i = 0; i < line!.episodes.length; i++)
-                  SizedBox(
-                    width: wide ? 112 : _narrowEpisodeWidth(context),
-                    child: OutlinedButton(
-                      onPressed: () => _play(d, _line, i),
-                      style: OutlinedButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 14),
-                        // The episode watched last time is highlighted.
-                        backgroundColor: resume != null && resume.$1 == _line && resume.$2 == i ? scheme.primaryContainer : null,
-                        side: BorderSide(color: scheme.outlineVariant),
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                      ),
-                      child: _episodeLabel(line.episodes[i].name, _downloads.find(d.site, line.name, line.episodes[i].id), i, marked),
-                    ),
-                  ),
-              ],
+            EpisodeButtons(
+              naming: naming,
+              buttonWidth: wide ? 112 : _narrowEpisodeWidth(context),
+              reserveMark: marked,
+              mark: (i) {
+                final download = _downloads.find(d.site, line.name, line.episodes[i].id);
+                return download == null ? null : EpisodeDownloadMark(key: Key('download-mark-$i'), item: download, compact: true);
+              },
+              button: (context, i, label, row) => OutlinedButton(
+                onPressed: () => _play(d, _line, i),
+                style: OutlinedButton.styleFrom(
+                  padding: row ? const EdgeInsets.symmetric(horizontal: 12) : const EdgeInsets.symmetric(horizontal: 8, vertical: 14),
+                  alignment: row ? Alignment.centerLeft : null,
+                  // The episode watched last time is highlighted.
+                  backgroundColor: resume != null && resume.$1 == _line && resume.$2 == i ? scheme.primaryContainer : null,
+                  side: BorderSide(color: scheme.outlineVariant),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                ),
+                child: label,
+              ),
             ),
           ],
         ],
@@ -628,17 +794,36 @@ class _DetailPageState extends State<DetailPage> {
     );
   }
 
-  /// An episode's name, and under it how far its download is when there is one (a downloaded one plays offline).
-  /// When any episode of the line has a download ([marked]), all of them keep room for it, so the buttons line up.
-  Widget _episodeLabel(String name, DownloadItem? download, int i, bool marked) {
-    final text = Text(name, maxLines: 1, overflow: TextOverflow.ellipsis);
-    if (!marked) return text;
-    return Column(mainAxisSize: MainAxisSize.min, children: [
-      text,
+  /// Under 选集, when the names need a word: whose titles stand next to this line's numbers, or that this site
+  /// only numbers its episodes while its remark speaks of dated ones (variety shows), with the way to another source.
+  List<Widget> _namingNote(VodDetail d, EpisodeNaming naming, ColorScheme scheme) {
+    final style = TextStyle(color: scheme.onSurfaceVariant, fontSize: 13);
+    if (naming.borrowedFrom != null) {
+      return [
+        const SizedBox(height: 4),
+        Text('这条线路只给了序号，标题取自线路「${naming.borrowedFrom}」的同一位置', key: const Key('detail-episodes-borrowed'), style: style),
+      ];
+    }
+    if (!naming.onlyNumbers || naming.labels.length < 2 || !_remarkNamesEpisodes.hasMatch(d.remarks) || d.site.startsWith('drive:')) return const [];
+    return [
       const SizedBox(height: 2),
-      SizedBox(height: 16, child: download == null ? null : EpisodeDownloadMark(key: Key('download-mark-$i'), item: download, compact: true)),
-    ]);
+      Wrap(
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 4,
+        children: [
+          Text('这个站点的选集只给了序号，没有每一期的标题', key: const Key('detail-episodes-numbers'), style: style),
+          TextButton(
+            onPressed: _showSourcePicker,
+            style: TextButton.styleFrom(visualDensity: VisualDensity.compact, padding: const EdgeInsets.symmetric(horizontal: 8)),
+            child: const Text('看看别的来源'),
+          ),
+        ],
+      ),
+    ];
   }
+
+  /// A remark that names an episode by more than its place: a date (`更新至20261120加更版`) or an issue (`更6期`).
+  static final _remarkNamesEpisodes = RegExp(r'\d{6,}|期|版');
 
   /// On a narrow screen the episode buttons fill the row: as many of about 84 dp as fit, at least three.
   static double _narrowEpisodeWidth(BuildContext context) {
@@ -646,6 +831,43 @@ class _DetailPageState extends State<DetailPage> {
     final width = MediaQuery.sizeOf(context).width - padding.left - padding.right - 48;
     final columns = ((width + 8) / 92).floor().clamp(3, 8);
     return (width - 8 * (columns - 1)) / columns - 0.5;
+  }
+
+  /// A line's chip: its name ([_lineChip]) and what the probe says of it (the wave while it is measured).
+  static Widget _lineLabel(List<PlayLine> lines, int i, bool simple, LineProbe? probe, ProbeWording wording) {
+    final name = Text(_lineChip(lines, i, simple));
+    if (!LineProbeBadge.shows(probe, wording)) return name;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [name, const SizedBox(width: 8), LineProbeBadge(key: Key('detail-line-probe-$i'), probe: probe!, wording: wording)],
+    );
+  }
+
+  /// After the lines: 「重新测一遍」 once they were probed, 「测一遍线路」 where the probe waits for 播放 (phones);
+  /// nothing with an engine from before the probe, or when only one line has the episode.
+  Widget? _probeAction(VodDetail d, LineProbeRun? run) {
+    final target = _playTarget(d);
+    if (target == null || d.site.startsWith('drive:') || LineProbes.linesWith(d, target.$1, target.$2).length < 2) return null;
+    // Probing by itself: no button until the history has said what to probe (a probe that has gone stale since
+    // can be asked for again).
+    if (run == null && LineProbeSettings.onDetail(context) && _probedKey == null) return null;
+    if (run != null && run.unsupported) return null;
+    final running = run?.running ?? false;
+    return TextButton.icon(
+      key: const Key('detail-probe-again'),
+      onPressed: running ? null : () => _probeLines(d, target.$1, target.$2, again: true),
+      icon: const Icon(Icons.refresh_rounded, size: 18),
+      label: Text(running ? '正在测…' : (run == null ? '测一遍线路' : '重新测一遍')),
+    );
+  }
+
+  /// A line on its chip: the site's name and how many episodes it has; in simple mode its number, and the episodes
+  /// only where the lines differ in that (one of them is ahead or behind).
+  static String _lineChip(List<PlayLine> lines, int i, bool simple) {
+    final count = lines[i].episodes.length;
+    if (!simple) return '${lines[i].name}  $count';
+    final differ = lines.any((l) => l.episodes.length != count);
+    return differ ? '${lineTitle(lines, i, numbered: true)} · $count 集' : lineTitle(lines, i, numbered: true);
   }
 
   Widget _kv(String k, String v, ColorScheme scheme) => Text.rich(
@@ -674,6 +896,53 @@ class _DetailPageState extends State<DetailPage> {
       .replaceAll('&gt;', '>')
       .replaceAll('&quot;', '"')
       .trim();
+}
+
+/// Developer mode: what the site answered, as the engine names it (the keys and ids a subscription's author needs).
+class _DevInfo extends StatelessWidget {
+  const _DevInfo({required this.detail, required this.line, required this.runtime});
+
+  final VodDetail detail;
+  final PlayLine? line;
+  final String runtime;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final first = line == null || line!.episodes.isEmpty ? null : line!.episodes.first;
+    final rows = <(String, String)>[
+      ('站点', '${detail.site}${runtime.isEmpty ? '' : '（$runtime）'}'),
+      ('vod_id', detail.id),
+      ('线路', detail.lines.isEmpty ? '无' : detail.lines.map((l) => '${l.name}×${l.episodes.length}').join('  ')),
+      if (first != null) ('首集地址', first.id),
+    ];
+    return Container(
+      key: const Key('detail-dev-info'),
+      margin: const EdgeInsets.only(top: 20),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(color: scheme.surfaceContainer, borderRadius: BorderRadius.circular(12)),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('开发者信息', style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 13)),
+          const SizedBox(height: 6),
+          for (final (k, v) in rows)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 2),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SizedBox(width: 72, child: Text(k, style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 12, height: 1.5))),
+                  Expanded(
+                    child: SelectableText(v, minLines: 1, maxLines: 3, style: const TextStyle(fontFamilyFallback: ['Cascadia Mono', 'Consolas', 'Menlo', 'monospace'], fontSize: 12, height: 1.5)),
+                  ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
 }
 
 /// The copies of a title found on other sites: the same title, then close names, as the search brings them.

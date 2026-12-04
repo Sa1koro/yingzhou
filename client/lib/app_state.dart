@@ -2,14 +2,18 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
+import 'diagnostics/dev_log.dart';
 import 'engine/discovery.dart';
 import 'engine/engine_client.dart';
 import 'engine/lan.dart';
+import 'engine/line_probe.dart';
 import 'engine/local_engine.dart';
 import 'engine/models.dart';
+import 'network_preferences.dart';
 import 'player_backend.dart';
 import 'settings.dart';
 import 'ui/theme.dart';
+import 'ui/user_mode.dart';
 
 typedef EngineClientFactory = EngineClient Function(Uri baseUrl);
 
@@ -23,8 +27,11 @@ class AppState extends ChangeNotifier {
     SettingsStore? settings,
     this._localEngine,
     this.waitStep = const Duration(milliseconds: 500),
-    this.playerBackend = mediaKitBackend,
-  }) : _settings = settings ?? MemorySettings();
+    this.playerBackend = createPlaybackBackend,
+  }) : _settings = settings ?? MemorySettings() {
+    // Read before the first connect writes the engine's address: that is how a first start is told.
+    userMode = UserModeController(_settings)..addListener(notifyListeners);
+  }
 
   final EngineClientFactory clientFactory;
 
@@ -34,10 +41,21 @@ class AppState extends ChangeNotifier {
 
   /// Local preferences of this client (window, player volume...).
   SettingsStore get settings => _settings;
+  late final network = ClientNetworkPreferences(_settings, () => engineUrl);
 
   /// Light or dark, as chosen in 设置 → 外观.
   late final ThemeChoice themeChoice = ThemeChoice(_settings);
+
+  /// What the line probe (线路体检) found, shared by the detail page, the player and what reports on the player.
+  final lineProbes = LineProbes();
+
+  /// Simple, standard or developer, as chosen in 设置 → 外观 (ui/user_mode.dart); pages that ask [AppScope.of]
+  /// follow a change.
+  late final UserModeController userMode;
   final LocalEngine? _localEngine;
+
+  /// The last lines the bundled engine printed (desktop); empty where the engine is not this app's child.
+  List<String> get engineOutput => _localEngine?.recentOutput ?? const [];
   final Duration waitStep;
   String engineUrl;
 
@@ -61,6 +79,7 @@ class AppState extends ChangeNotifier {
   /// bundled engine (desktop) or waits for the embedded one (Android) to come up.
   Future<void> start() async {
     engineUrl = _settings.getString(_engineUrlKey) ?? engineUrl;
+    await network.migrateUpdateProxy();
     currentSiteKey = _settings.getString(_siteKey);
     await connect();
     if (connected || !_isLocal(engineUrl)) return;
@@ -220,15 +239,22 @@ class AppState extends ChangeNotifier {
     client.token = saved == null || saved.isEmpty ? null : saved;
     client.onUnauthorized = (e) => _pairingRequired(client, e);
     info = null;
+    engineSettings = null;
     summary = null;
     sites = const [];
     subscriptions = const [];
     configError = null;
     info = await client.info();
     error = null;
+    DevLog.instance.info('引擎', '已连接 ${info!.name} ${info!.version}（${info!.platform}，协议 v${info!.protocol}）', detail: {'地址': engineUrl});
     await _settings.setString(_engineUrlKey, engineUrl);
     try {
       engineSettings = await client.settings();
+      if (network.githubPending) {
+        final pending = network.githubSettings;
+        engineSettings = await client.patchSettings({'githubProxy': pending.githubProxy, 'githubProxyPrefix': pending.githubProxyPrefix});
+      }
+      await network.rememberGithub(engineSettings!);
     } on EngineException catch (e) {
       if (_refused(e)) return;
       engineSettings = null;
@@ -335,10 +361,12 @@ class AppState extends ChangeNotifier {
 
   /// Turns the GitHub proxy on or off (and names it), then loads the current subscription again the new way.
   Future<void> setGithubProxy({required bool enabled, String? prefix}) => _run(() async {
-    final current = engineSettings ?? const EngineSettings();
-    engineSettings = await client.updateSettings(
-      current.copyWith(githubProxy: enabled, githubProxyPrefix: prefix),
-    );
+    final current = engineSettings ?? network.githubSettings;
+    final next = current.copyWith(githubProxy: enabled, githubProxyPrefix: prefix);
+    await network.rememberGithub(next, pending: true);
+    if (!connected || engineSettings == null) return;
+    engineSettings = await client.updateSettings(next);
+    await network.rememberGithub(engineSettings!);
     final active = summary;
     if (active == null) {
       // Nothing loaded, perhaps because of the very address this setting changes: let the engine try again.
@@ -347,6 +375,19 @@ class AppState extends ChangeNotifier {
     }
     summary = await client.activate(active.subscriptionId, repo: active.repos.isEmpty ? null : active.url);
     await _loadSites();
+  });
+
+  Future<void> setNetworkProxy(String address, {required bool updates, required Set<String> scopes}) => _run(() async {
+    await network.saveHttp(address, updates: updates);
+    final current = engineSettings;
+    if (!connected || current == null || !current.supportsProxyScopes) return;
+    final changed = scopes.length != current.proxyScopes.length || !scopes.containsAll(current.proxyScopes);
+    if (!changed && (scopes.isEmpty || address == current.httpProxy)) return;
+    try {
+      engineSettings = await client.patchSettings({'httpProxy': address, 'proxyScopes': scopes.toList()});
+    } on EngineException catch (exception) {
+      throw EngineException(exception.code, '本机设置已保存，引擎设置未保存（${exception.message}）', statusCode: exception.statusCode);
+    }
   });
 
   /// Chooses the DNS-over-HTTPS server the engine looks names up with ('' for the system's DNS). It applies from
@@ -513,6 +554,8 @@ class AppState extends ChangeNotifier {
   Future<void> _loadSites() async {
     sites = await client.sites();
     configVersion++;
+    final s = summary;
+    if (s != null) DevLog.instance.info('订阅', '${s.sites} 个站点 · ${s.parses} 个解析 · ${s.lives} 组直播', detail: {'配置': s.url});
     final browsable = browsableSites;
     // The site last chosen in this config, else the current one if this config has it, else its first.
     final perConfig = _configSiteKey;
@@ -532,6 +575,7 @@ class AppState extends ChangeNotifier {
       await action();
     } on EngineException catch (e) {
       error = e.message;
+      DevLog.instance.error('引擎', e.message, detail: {'代码': e.code, if (e.statusCode != null) '状态': '${e.statusCode}'});
     } finally {
       busy = false;
       notifyListeners();

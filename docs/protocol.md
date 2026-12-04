@@ -100,7 +100,7 @@ tvsig=<过期时间，秒，36 进制>.<设备 id 或 local>.<HMAC-SHA256 前 16
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/settings` | `{githubProxy, githubProxyPrefix, doh, streamCache, streamCacheMaxMB, danmakuConfigApi, danmakuApi}` |
+| GET | `/settings` | `{githubProxy, githubProxyPrefix, httpProxy, proxyScopes, doh, streamCache, streamCacheMaxMB, danmakuConfigApi, danmakuApi}` |
 | PUT | `/settings` | 同样的对象，**可以只带要改的字段**，没带的保持原值；保存并立即生效，返回规整后的完整对象。改 GitHub 代理后当前配置不会自动重新加载，客户端随后重新 `activate` |
 | GET | `/network` | 当前配置的网络项和 DNS 选择，见下 |
 | GET | `/github-proxy` | 可选的 GitHub 加速代理：`{presets: [{name, prefix}], probeUrl}` |
@@ -127,7 +127,9 @@ tvsig=<过期时间，秒，36 进制>.<设备 id 或 local>.<HMAC-SHA256 前 16
 
 `streamCache`（默认 `true`）和 `streamCacheMaxMB`（默认 2048，引擎会限制在 200 到 1048576 之间）控制播放缓存，见下面"播放缓存"一节；改它们不需要重新加载配置。
 
-`githubProxy` 为 `false`（默认）时，GitHub 上的文件（`raw.githubusercontent.com`、`github.com` 等）直接向 GitHub 取，地址前面被订阅写上的代理（`https://<代理>/https://raw.githubusercontent.com/…`，带不带内层的 `https://` 都认）会被去掉；为 `true` 时改经 `githubProxyPrefix` 取，失败再直连。`/config` 的 `url` 始终是订阅里写的原样，`fetchedUrl` 是实际访问的地址。
+`githubProxy` 为 `false`（默认）时，GitHub 上的文件（`raw.githubusercontent.com`、`github.com` 等）直接向 GitHub 取，地址前面被订阅写上的代理（`https://<代理>/https://raw.githubusercontent.com/…`，带不带内层的 `https://` 都认）会被去掉。开启后，公开下载优先经 `githubProxyPrefix` 取，失败再直连。`/config` 的 `url` 始终是订阅里写的原样，`fetchedUrl` 是优先使用的地址。
+
+`httpProxy` 是引擎所在设备可达的 HTTP 代理，格式为 `主机:端口` 或 `[IPv6]:端口`。`proxyScopes` 可多选 `config`（订阅、多仓、站点扩展配置和直播列表）、`modules`（蜘蛛脚本、JAR、Python 运行时和 pip 依赖）以及 `playback`（播放地址解析请求和网页嗅探）。默认地址为空，范围为 `[]`。引擎按用途选择 HTTP 代理，回环和常用局域网地址直连。播放器自行发送的媒体数据与引擎发送的解析请求是两条独立链路。本机更新的选择由客户端保存，引擎和客户端都能同时使用 GitHub 加速和所选的 HTTP 代理。
 
 `/github-proxy` 的 `presets` 是引擎内置的公共加速代理（`prefix` 以 `/` 结尾，GitHub 地址直接接在后面），`githubProxyPrefix` 可以是其中之一，也可以是别的。`/github-proxy/probe` 同时取 `probeUrl`（本项目公开仓库里固定提交下的一个约 100 字节的文件）：先直连 GitHub（结果里 `prefix` 为空串、排第一），再经每个前缀各一次，不受 `githubProxy` 设置影响、不会改道，除这一个 GET 外不发送任何东西。前缀会被规整（补 `https://` 和结尾的 `/`）、去重，最多 20 个；每个最多等 8 秒，所以整个请求最长约 8 秒。`ok` 表示取回的内容确实是那个文件（有的代理对任何地址都回答 200 和一个自己的页面，算作失败）；`ms` 是从发出到读完（或失败）的毫秒数；`error` 是失败原因，如 `HTTP 503 from <host>`、`timeout talking to <host>`、`answered, but not with the file`。旧引擎没有这两个接口（404），客户端这时只显示开关和地址输入框。
 
@@ -193,6 +195,42 @@ event: end       data: {"sites":40,"ms":9120}
 这一集有**下载完成**的副本时（站点、线路、`episodeId` 都相同），`/play/resolve` 直接返回它，不向站点要地址、不联网：`url` 是 `/dl/<id>/index.m3u8`（HLS）或 `/dl/<id>/film.<扩展名>`（直链下载），`download` 是下载的 id，`headers` 为空，`cache` 为空。见下面"离线下载"。
 
 引擎尽量自己走完解析链（直链 / JSON 解析接口 / `jx` / 网页嗅探）。网页嗅探：桌面与 NAS 引擎用无头 Edge/Chrome（CDP，浏览器装在非标准位置时设 `TVBOX_BROWSER`），Android 内置引擎用 WebView；判定规则同 TVBox（配置 `rules` 的 `host`/`rule`/`filter`，再加内置视频地址正则），返回的 `headers` 带上页面实际使用的 Referer / User-Agent / Cookie。配置的顶层 `headers` 里有播放地址所在域名的条目时，它的请求头也并进 `headers`（同名覆盖）；直播线路的 `headers` 同理。`/info` 的 `capabilities.sniff` 表示引擎能否嗅探；不能时才返回 `kind: "sniff"`，由客户端自行嗅探（或提示换线路）。
+
+### 线路体检
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/play/probe` | `{site, lines: [{line, episodeId}], direct?}` → SSE：每测完一条线路一个 `line` 事件（按完成的先后），最后一个 `end` |
+
+同一集在几条线路上能不能播、快不快，按下「播放」之前就知道（设计见 [design/line-probe.md](design/line-probe.md)）。`lines` 由客户端给：同一集在每条线路上的 `episodeId` 只有它知道。`direct` 与 `/play/resolve` 相同（体检都是在引擎这边量的）。
+
+```
+event: line
+data: {"index":0,"line":"线路一","state":"ok","kind":"hls","width":1920,"height":1080,"resolveMs":180,"firstByteMs":420,"bytesPerSecond":3355443,"parsedBy":"","reason":""}
+
+event: line
+data: {"index":1,"line":"线路二","state":"dead","kind":"","resolveMs":12,"parsedBy":"","reason":"连不上"}
+
+event: end
+data: {}
+```
+
+- `index`：这条线路在请求 `lines` 里的位置。`line`：线路名，原样带回。
+- `state`：`ok`（解析成功，播放列表和视频开头都取到了，网速够）、`slow`（取到了，但网速不够这个清晰度用，或者到了时间才回来、整次体检收尾时还没回来）、`dead`（解析失败，或地址打不开）、`sniff`（要网页嗅探才有地址，体检不替它开浏览器）、`skipped`（超过一次体检的线路数上限，没测）。
+- `kind`：`hls` | `file`；没取到视频时为空。
+- `width` / `height`：主列表里最高一档的 `RESOLUTION`，没有就不出现。`resolveMs`：解析地址用了多久。`firstByteMs`：从拿到地址到视频的第一批字节（HLS 是第一个分片的）。`bytesPerSecond`：读第一个分片（或文件开头）的速度。**量不到的数字不出现，不是 0。**
+- `parsedBy`：哪个解析器给的地址，同 `PlayInfo.parsedBy`。
+- `reason`：`dead` 和 `slow` 时的一句话原因，其余为空。现有的：`超时`、`解析超时`、`解析失败`、`连不上`、`404`、`被拒绝`、`服务器出错`、`不是视频`、`没有内容`、`播放列表是空的`、`打不开`、`不支持`、`找不到`、`网速不够`、`HTTP <状态码>`；客户端原样显示，不要按它分支（分支看 `state`）。
+
+怎么测：
+
+- 解析走 `/play/resolve` 的同一套代码（解析器、请求头、`hosts`、「播放」用途的代理、网盘），只是不做网页嗅探。jar / js / Python 站点会真的调蜘蛛的 `playerContent`，所以只测请求里的这一集。
+- 取视频和引擎的 `/m3u8`、播放缓存取片源时一样（配置的 `hosts`、`headers`、DNS），去广告规则也一样：HLS 取播放列表（主列表取 `RESOLUTION` 最高的一档），再取第一个分片；不是 HLS 的地址带 `Range: bytes=0-524287` 取开头。分片或文件读前 512 KB 或 1.5 秒（先到为准）算网速。
+- 同时测 3 条，一次最多测 6 条，其余立即回 `skipped`。每条：解析最多 6 秒（超过是 `dead`、`解析超时`），从拿到地址到视频第一批字节最多 4 秒（什么都没回来是 `dead`、`超时`；晚到的是 `slow`、`超时`）。整次请求 10 秒收尾，还没回来的线路回 `slow`、`超时`（不回 `dead`：慢和坏分开）。
+- 网速低于清晰度需要的是 `slow`、`网速不够`：1080p 约 0.6 MB/s，4K 约 2.5 MB/s，更低或不知道清晰度约 0.3 MB/s（MB = 1024 × 1024 字节）。
+- 结果按「订阅配置 + 站点 + 线路 + `episodeId`」缓存 5 分钟，命中的立即回，不再解析、不再联网。一个主机（主机名 + 端口）2 分钟内两次连不上，这个主机上的其余线路直接回 `dead`、`连不上`，不再去碰（这种结果不缓存）。
+- 没有生效的订阅回 409，没有这个站点回 404，都在开始推送之前。`lines` 为空时只有一个 `end`。
+- 等结果期间每隔不到半秒有一行 `:` 开头的 SSE 注释（保活）：引擎靠写失败发现客户端已经断开，然后取消还没测完的线路。客户端忽略这些行即可。断开连接就是取消体检。
 
 ## 弹幕
 
@@ -372,6 +410,34 @@ DriveEntry   {name, path, dir, size, modified, type: folder|video|subtitle|other
 
 `subtitle` / `audio` 是给这部片选的字幕和音轨，客户端写、客户端读，引擎不解释：`off`（关闭字幕）、`lang:<语言>`、`name:<轨道名>`，空为播放器默认。
 
+## 备份
+
+把订阅、引擎设置、观看历史和收藏存成一个文件，换设备、换引擎时再导进去。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/backup` | 备份（见下） |
+| POST | `/backup?dryRun=1` | 请求体是一个备份：回答导入它会改什么，什么都不写 |
+| POST | `/backup` | `{backup: {…}, include: {subscriptions, history, favorites, settings}}`：导入，回答实际改了什么 |
+
+```json
+{
+  "format": "yingzhou-backup", "version": 1,
+  "exportedAt": 1795097938765,
+  "from": {"name": "客厅电脑"},
+  "subscriptions": [{"id": "a1b2c3d4", "name": "家里的", "url": "https://…/tv.json", "usedAt": 1795097000000}],
+  "settings": {"githubProxy": false, "doh": "", …},
+  "history": [{"site", "vodId", "name", "positionMs", "updatedAt", …}],
+  "favorites": [{"site", "vodId", "name", "addedAt", …}]
+}
+```
+
+- `exportedAt` 是毫秒时间戳；`from.name` 是引擎在局域网里的名字，没有时是它的平台。`subscriptions` 和 `/subscriptions` 一样，**地址是明文**（文件是用来还原的，不脱敏）；`settings` 和 `/settings` 一样；`history`、`favorites` 是全部。
+- 回答（预览和导入相同）：`{subscriptions: {add, skip}, history: {add, update, keep}, favorites: {add, skip}, settings: {keys: [...]}}`。
+- 导入从不删除：地址相同的订阅跳过（这里的名字不变）；同一部片（站点和 `vodId` 相同）的观看记录取 `updatedAt` 晚的那条，备份里的晚就 `update`，这里的晚或一样就 `keep`，记录保留原来的时间；收藏没有的才加；设置只在 `include.settings` 为 `true` 时写，`keys` 是值真正变了的那几项。导入设置后不会重新加载配置，由客户端决定。
+- `include` 里没写的部分：订阅、历史、收藏照常导入，设置不导入。预览只给一个备份时按全部（含设置）回答；也可以和导入一样给 `{backup, include}`。
+- 不是映舟的备份（不是 JSON 对象、`format` 不对、没有 `version`）回答 400 `BAD_BACKUP`「这不是映舟的备份文件」；`version` 比引擎认识的新时 400 `BACKUP_TOO_NEW`；内容不完整时 400 `BAD_BACKUP`「备份文件不完整或已经损坏」；导入时没有 `backup` 回答 400 `BAD_REQUEST`。
+
 ## Python 蜘蛛
 
 只有桌面 / NAS 的独立引擎有这组接口（安卓内置引擎没有 Python，返回 404，客户端据此不显示「Python 蜘蛛」设置）。谁能用引擎谁就能看；改动只接受本机的请求（403 `LOCAL_ONLY`），因为 Python 的位置是引擎要运行的程序，安装是往那台机器上放软件。
@@ -419,7 +485,7 @@ Python 站点调用失败时的错误码：`PY_UNAVAILABLE`（没有可用的 Py
 | WS | `/remote/screen` | 屏幕端：先说 `hello`，然后发状态、收命令 |
 | WS | `/remote/control?screen=<id>` | 遥控端：立即收到那块屏幕最近的状态，之后每次变化都收到；发命令 |
 
-网页遥控器在 `/remote/`（不在 `/api/v1` 下）：`index.html`、`remote.css`、`remote.js`、`icon.svg`、`manifest.webmanifest` 五个静态文件，没有依赖也没有构建步骤，**不需要令牌**（它自己经 `POST /pair` 配对，令牌存在手机浏览器的 localStorage 里）。地址后面可以带 `#code=<配对码>`，网页拿它直接配对后从地址里去掉；`#tab=play` 直接打开「播放」页。响应带 `Content-Security-Policy`（只运行自己的脚本）：屏幕报上来的片名、集名来自第三方站点，网页只把它们当文字显示。
+网页遥控器和控制台在 `/remote/`（不在 `/api/v1` 下）：`index.html`、`remote.css`、`remote.js`、`icon.svg`、`manifest.webmanifest` 五个静态文件，加上控制台各页第一次打开时才加载的 `pages/sources.js`、`pages/data.js`、`pages/logs.js`、`pages/settings.js`（固定的清单，`/remote/` 下别的路径都是 404），没有依赖也没有构建步骤，**不需要令牌**（它自己经 `POST /pair` 配对，令牌存在手机浏览器的 localStorage 里）。宽度 900 像素以上是左侧导航（遥控与播放、订阅与站点、数据、日志与崩溃、设置），更窄是底栏（遥控、播放、更多）。地址后面可以带 `#code=<配对码>`，网页拿它直接配对后从地址里去掉；`#page=<页>` 打开某一页（`remote`、`playing`、`sources`、`data`、`logs`、`settings`，手机上还有 `more`），可以和 `#code=` 一起用（`#page=logs&code=123456`）；`#tab=play` 和 `#page=playing` 一样。响应带 `Content-Security-Policy`（只运行自己的脚本）：屏幕报上来的片名、集名来自第三方站点，网页只把它们当文字显示。
 
 **谁能被遥控**：屏幕都是自己连上来的。客户端里的「允许手机遥控」默认关闭，关着的时候它根本不连 `/remote/screen`，不在列表里，也就没有任何办法遥控它；打开后登记，关掉即断开。能遥控的是能通过引擎鉴权的调用方：本机，或局域网共享开着时配对过的设备。配对过的设备可以遥控登记在这台引擎上的任何屏幕（它本来也能用这台引擎的全部接口）。
 
@@ -443,11 +509,11 @@ Python 站点调用失败时的错误码：`PY_UNAVAILABLE`（没有可用的 Py
 | 屏幕 → 引擎 | `{"type":"state","state":{…}}` | 屏幕现在的状态（见下）。引擎留着最近的一份，并转给所有遥控端 |
 | 引擎 → 屏幕 | `{"type":"controllers","count","names":[…]}` | 遥控端来了或走了；`names` 是它们配对时的设备名（本机是"本机"） |
 | 引擎 → 屏幕 | `{"type":"command","from","id","name","args":{…}}` | 一个遥控端的命令。`from` 是那个遥控端在引擎里的会话号，`id` 是遥控端自己给的（可以没有） |
-| 屏幕 → 引擎 | `{"type":"result","to","id","ok","message"}` | 命令的结果，`to` 填命令的 `from`。做不了时 `ok=false`，`message` 是给拿着手机的人看的原因 |
+| 屏幕 → 引擎 | `{"type":"result","to","id","ok","message","data"}` | 命令的结果，`to` 填命令的 `from`。做不了时 `ok=false`，`message` 是给拿着手机的人看的原因（引擎只留前 200 字）。`data` 可以没有：命令回答的内容（一页日志、一条崩溃记录、几项设置），必须是 JSON 对象，不是对象时引擎把它丢掉、结果照转；`ok=false` 时也可以带 |
 | 遥控端 → 引擎 | `{"type":"command","id","name","args":{…}}` | 转给屏幕 |
 | 引擎 → 遥控端 | `{"type":"screen","screen":{id,name,platform,form,version}}` | 连上后的第一条 |
 | 引擎 → 遥控端 | `{"type":"state","state":{…}}` | 连上后立即一条（屏幕已经报过状态的话），之后每次变化一条 |
-| 引擎 → 遥控端 | `{"type":"result","id","ok","message"}` | 自己发的那条命令的结果（只发给发命令的那个遥控端） |
+| 引擎 → 遥控端 | `{"type":"result","id","ok","message","data"}` | 自己发的那条命令的结果（只发给发命令的那个遥控端）；屏幕带了 `data` 就原样带上，没带就没有这个字段 |
 | 引擎 → 遥控端 | `{"type":"gone"}` | 屏幕断开了；随后连接以 4410 关闭 |
 
 关闭码：
@@ -488,14 +554,30 @@ Python 站点调用失败时的错误码：`PY_UNAVAILABLE`（没有可用的 Py
     "groups": ["央视", …], "group": 0,             // 只有直播有：频道分组，group 是正在浏览的分组
     "subtitles": [{"id": "off", "name": "关闭"}, {"id", "name"}, …], "subtitleId": "…",   // 只有点播有；没有字幕时是空数组
     "audios": [{"id", "name"}, …], "audioId": "…",
-    "danmaku": true                   // 只有点播有：弹幕开关
+    "danmaku": true,                  // 只有点播有：弹幕开关
+    "info": {                         // 只有点播有：「播放信息」那几项
+      "health": "waiting" | "smooth" | "enough" | "thin",   // 正在缓冲 / 很顺（缓冲 ≥ 10 秒）/ 够用（≥ 3 秒）/ 快见底
+      "bufferSeconds": 12.4,          // 已缓冲的秒数
+      "width": 1920, "height": 1080,  // 不知道时 null，下同
+      "fps": 25.0, "bytesPerSecond": 3355443, "hwdec": true,   // hwdec：硬件解码 true、软件解码 false
+      "droppedFrames": 2,
+      "source": "某站", "line": "线路一", "lineCount": 3,
+      "how": "直链 · 直连片源",        // 播放地址怎么来的，和应用里的写法一样
+      "switched": ["线路二：打不开（…）"]   // 这一集换过的线路和原因
+    },
+    "chain": {                        // 只有开发者模式才有：「片源从哪来」，已脱敏
+      "steps": [{"title": "订阅", "detail": "<订阅地址>", "ms": 120, "ok": true}, …],   // ms 可以没有；还没到的那步 ok=false 并带 pending=true
+      "text": "片名：…"               // 应用里「复制诊断信息」复制的那段
+    }
   }
 }
 ```
 
+`info` 里的画面、网速、解码几项是播放器（libmpv）自己报的，只在有遥控端连着时读，跟着状态大约 5 秒更新一次；没有 libmpv 的播放器没有这几项（null）。`chain` 和 `info.switched` 离开设备前和诊断信息一样经过脱敏。
+
 ### 命令
 
-`name` 和 `args`。前五个由客户端的外壳处理，其余交给正在播放的页面（点播播放页或直播页）；没有在播放时回答 `ok=false`「屏幕上现在没有在播放」。
+`name` 和 `args`。前五个和下面「应用自己的数据」里的命令由客户端的外壳处理（在哪一页都行），其余交给正在播放的页面（点播播放页或直播页）；没有在播放时回答 `ok=false`「屏幕上现在没有在播放」。
 
 | 命令 | 参数 | 作用 |
 |---|---|---|
@@ -521,6 +603,35 @@ Python 站点调用失败时的错误码：`PY_UNAVAILABLE`（没有可用的 Py
 | `stop` | — | 点播：退出播放页；直播：退出全屏 |
 
 **按键是真的按键**：客户端把 `key` 合成为 Flutter 的按键事件（方向键、`select`、`goBack`、`contextMenu`、媒体键），走和电视盒子遥控器完全相同的路径，所以焦点移动、每个页面自己的按键处理都不用为遥控另写。`back` 没有任何页面处理时，客户端像安卓的系统返回键那样关掉最上面的页面。不提供、也不打算提供的：控制操作系统的鼠标键盘、系统音量、唤醒和关机。
+
+### 应用自己的数据
+
+日志、崩溃记录、内置引擎的输出和应用自己的设置在客户端里，不在引擎上；网页控制台用下面这些命令向屏幕要，屏幕在结果的 `data` 里回答。诊断相关的内容离开设备之前都经过和「复制诊断信息」相同的脱敏（订阅地址、令牌、签名参数、用户目录），网页拿到的可以直接贴出去。一条回答最长约 380 KB（屏幕的消息上限是 512 KB），更长的日志分页，更长的文本只带前面（日志只带最后几行）。
+
+| 命令 | 参数 | `data` |
+|---|---|---|
+| `diag.summary` | — | `{app:{version, platform, form}, engine:{version, kind}, crashes:[{id, time, source, label, title, repeated}], logCount, hasEngineLog}`。`kind`：`embedded`（安卓应用里的引擎）、`local`（本机，电脑自带的引擎）、`remote`（别的设备上）。`crashes` 新的在前，`time` 是 ISO-8601（UTC），`source` 是 `flutter` / `platform` / `zone` / `android` / `engine`，`label` 是应用里的叫法（界面错误、引擎退出…），`title` 是第一句 |
+| `diag.log` | `{after?, limit?}` | `{entries:[{seq, time, level, module, message, detail}], next, more}`：序号大于 `after` 的日志，旧的在前，最多 `limit` 条（默认 200，最多 500）。`seq` 从 1 起递增、应用运行期间不重复；`level` 是 `info` / `warn` / `error`；`detail` 是字符串到字符串的对象。下次带 `after=next` 就接上；`more=true` 表示后面还有。`after` 比最新的序号还大（应用重新启动过）时从头给 |
+| `diag.crash` | `{id}` | `{text}`：`diag.summary` 列出的那一条崩溃记录的全文。没有这条时 `ok=false` |
+| `diag.engineLog` | `{lines?}` | `{text, title, hasEngineLog}`：内置引擎输出的最后 `lines` 行（默认 300，最多 2000）。电脑上是自带引擎的 `engine.log`，安卓上是这个应用的 logcat；用的是别的设备上的引擎时 `text` 为空、`hasEngineLog=false` |
+| `diag.report` | — | `{text}`：和「复制诊断信息」相同的全文 |
+| `setting.get` | `{keys?}` | `{values:{键: 值}, locked}`：不带 `keys` 是下表全部；不在下表里的键不回答。`locked`：简单模式设了 4 位密码 |
+| `setting.set` | `{key, value, pin?}` | 改好了回答 `{values:{key: 新值}, locked}`；键不在下表、值不对时 `ok=false` 和一句原因。`locked` 时要带 `pin`（和设置里的同一个 4 位密码），没带或不对时 `ok=false`，`data` 是 `{locked: true}` |
+
+能从手机上读写的设置只有这几项：
+
+| 键 | 值 | 说明 |
+|---|---|---|
+| `ui.userMode` | `simple` / `standard` / `developer` | 用法 |
+| `ui.startPage` | `resume` / `home` / `library` | 打开映舟时先显示 |
+| `danmaku.enabled` | `true` / `false` | 弹幕默认开或关（默认开） |
+| `player.osdClock` | `off` / `osd` / `always` | 屏显时间（默认 `osd`） |
+| `play.probeOnDetail` | `true` / `false` | 打开详情时测线路（手机默认关，其他默认开） |
+| `remote.screenName` | 1 到 40 个字 | 这块屏幕在局域网里的名字。改了以后屏幕用新名字重新登记，遥控端会先收到 `gone` 再连上 |
+
+开关（`danmaku.enabled`、`play.probeOnDetail`）读出来是布尔值，写的时候布尔值和字符串 `"true"` / `"false"` 都可以。
+
+「诊断与反馈」页的二维码打开网页控制台的日志页：`http://<引擎的局域网地址>/remote/#page=logs`；引擎就在这台设备上时带上现在的配对码，`#page=logs&code=<配对码>`（和配对二维码一样，配对过的手机用不上它）。
 
 ## 兼容端点（不在 `/api/v1` 下）
 

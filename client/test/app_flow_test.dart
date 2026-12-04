@@ -80,7 +80,10 @@ void main() {
       },
     ]);
 
-    await tester.tap(find.text('推荐片'));
+    // Something was watched: 首页 opens on 继续看. The title is opened from the site's recommendations here.
+    await tester.tap(find.text('推荐'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('推荐片').last);
     await tester.pumpAndSettle();
     expect(find.text('继续播放 第2集  01:01'), findsOneWidget);
     expect(find.text('从头播放'), findsOneWidget);
@@ -116,7 +119,9 @@ void main() {
         'updatedAt': 1,
       },
     ]);
-    await tester.tap(find.text('推荐片'));
+    await tester.tap(find.text('推荐'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('推荐片').last);
     await tester.pumpAndSettle();
     expect(find.text('继续播放 第3集  00:05'), findsOneWidget);
   });
@@ -128,7 +133,7 @@ void main() {
 
     final toggle = find.byKey(const Key('github-proxy-switch'));
     expect(tester.widget<SwitchListTile>(toggle).value, isFalse);
-    expect(find.textContaining('已关闭：直连 GitHub'), findsOneWidget);
+    expect(find.textContaining('用于 GitHub 上的配置源、组件和应用更新'), findsOneWidget);
     expect(find.widgetWithText(TextField, '代理地址'), findsNothing);
     // 源 (kept alive behind 设置) shows what the subscription was loaded from.
     expect(find.textContaining('实际访问', skipOffstage: false), findsNothing);
@@ -136,7 +141,7 @@ void main() {
     await tester.tap(toggle);
     await tester.pumpAndSettle();
     expect(tester.widget<SwitchListTile>(toggle).value, isTrue);
-    expect(find.textContaining('代理失败时再直连'), findsOneWidget);
+    expect(find.textContaining('开启后优先使用镜像，失败时尝试直连'), findsOneWidget);
     expect(tester.widget<TextField>(find.widgetWithText(TextField, '代理地址')).controller!.text, 'https://ghfast.top/');
     expect(find.text('实际访问：https://ghfast.top/http://example.test/tv.json', skipOffstage: false), findsOneWidget, reason: 'loaded again through the proxy');
 
