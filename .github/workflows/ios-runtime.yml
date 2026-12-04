@@ -141,6 +141,8 @@ jobs:
           echo "--- subscriptions"; curl -s -m 10 "http://127.0.0.1:9978/api/v1/subscriptions" | head -c 300; echo
           echo "--- engine.log"; tail -n 80 "$data/Library/Caches/engine.log" || true
           echo "--- the app's standard output"; tail -n 40 "$data/tmp/app-out.log" || true
+          # A JVM that gives up writes what it was doing next to the app's temporary files.
+          for report in "$data"/tmp/hs_err_pid*.log; do [ -f "$report" ] && { echo "--- $report"; head -n 160 "$report" | cut -c1-300; }; done || true
           echo "--- the app's standard error"; tail -n 60 "$data/tmp/app-err.log" || true
           echo "--- is the app running"; xcrun simctl spawn "$DEVICE" launchctl list | grep -i "$APP_ID" || echo "no"
           sleep 8

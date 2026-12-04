@@ -4,6 +4,7 @@
 // and headers. Without it this file is only the channel that says there is no engine.
 #if YZ_EMBEDDED_JVM
 #include <jni.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -104,9 +105,49 @@ static jint JNICALL jvmPrint(FILE *stream, const char *format, va_list arguments
     return written;
 }
 
+/// How many of each signal came in that the JVM would have died of (see quietSignals).
+static volatile sig_atomic_t brokenPipes = 0, oversizedFiles = 0;
+static void countSignal(int number) {
+    if (number == SIGPIPE) brokenPipes++;
+    else if (number == SIGXFSZ) oversizedFiles++;
+}
+
+/// SIGPIPE and SIGXFSZ become ours, and do nothing. The JVM only wants to ignore them too, but its handler first
+/// reads the place the signal came from, which the interpreter-only JVM cannot do: it ends the whole app instead
+/// (as Yingxia's apps found). A write to a connection the other side has closed raises SIGPIPE, in this JVM or
+/// anywhere else in the app; it then fails with an error, as it should.
+static void quietSignals(void) {
+    struct sigaction quiet;
+    memset(&quiet, 0, sizeof quiet);
+    quiet.sa_handler = countSignal;
+    sigemptyset(&quiet.sa_mask);
+    quiet.sa_flags = SA_RESTART;
+    sigaction(SIGPIPE, &quiet, NULL);
+    sigaction(SIGXFSZ, &quiet, NULL);
+}
+
+/// How a signal is handled at the moment, for the start's log.
+static const char *handling(int number) {
+    struct sigaction current;
+    if (sigaction(number, NULL, &current) != 0) return "?";
+    void *handler = (current.sa_flags & SA_SIGINFO) ? (void *)current.sa_sigaction : (void *)current.sa_handler;
+    if (handler == (void *)SIG_DFL) return "default";
+    if (handler == (void *)SIG_IGN) return "ignored";
+    return handler == (void *)countSignal ? "ours" : "handled";
+}
+
+static void markSignals(const char *when) {
+    mark("signals %s: SEGV %s, BUS %s, ILL %s, FPE %s, TRAP %s, PIPE %s, XFSZ %s, USR1 %s, USR2 %s, PROF %s; pipes broken so far %d", when,
+         handling(SIGSEGV), handling(SIGBUS), handling(SIGILL), handling(SIGFPE), handling(SIGTRAP), handling(SIGPIPE), handling(SIGXFSZ),
+         handling(SIGUSR1), handling(SIGUSR2), handling(SIGPROF), (int)brokenPipes);
+}
+
 /// The JVM ends the whole process when it gives up; these leave a line first.
 static void JNICALL jvmExit(jint code) { mark("the JVM is exiting with code %d", (int)code); }
-static void JNICALL jvmAbort(void) { mark("the JVM is aborting"); }
+static void JNICALL jvmAbort(void) {
+    mark("the JVM is aborting");
+    markSignals("at the abort");
+}
 
 static void runEngine(int port, NSString *data, NSString *log, NSString *classpath, NSString *runtime) {
     @autoreleasepool {
@@ -114,7 +155,10 @@ static void runEngine(int port, NSString *data, NSString *log, NSString *classpa
             // As Yingxia's apps start this JVM: one collector, -Xrs and no attach listener (the JVM is a guest in
             // this process), a deep stack for the interpreter. Classes converted from dex are not verified, as on
             // the desktop.
-            @"-Xmx512m", @"-Xms32m", @"-Xss2m", @"-XX:+UseSerialGC", @"-XX:+DisableAttachMechanism", @"-Xrs",
+            @"-Xmx512m", @"-Xms32m", @"-Xss2m", @"-XX:CompressedClassSpaceSize=128m", @"-XX:+UseSerialGC",
+            @"-XX:+DisableAttachMechanism", @"-Xrs",
+            // Signals that are handled when the JVM starts stay as they are (quietSignals).
+            @"-XX:+AllowUserSignalHandlers",
             @"-XX:+UnlockDiagnosticVMOptions", @"-XX:-BytecodeVerificationRemote",
             [@"-Djava.home=" stringByAppendingString:runtime],
             [@"-Djava.class.path=" stringByAppendingString:classpath],
@@ -133,13 +177,18 @@ static void runEngine(int port, NSString *data, NSString *log, NSString *classpa
         JavaVMInitArgs init = { .version = JNI_VERSION_1_8, .nOptions = (jint)(count + 3), .options = options, .ignoreUnrecognized = JNI_FALSE };
         JavaVM *vm = NULL;
         JNIEnv *env = NULL;
+        markSignals("before the JVM");
+        quietSignals();
         mark("creating the JVM (home %s)", runtime.UTF8String);
         jint status = JNI_CreateJavaVM(&vm, (void **)&env, &init);
         if (status != JNI_OK) {
             mark("JNI_CreateJavaVM returned %d", (int)status);
             return;
         }
+        // Again, in case the JVM took them over all the same.
+        quietSignals();
         mark("the JVM is up");
+        markSignals("with the JVM");
         jclass launcher = (*env)->FindClass(env, "tvbox/engine/server/EmbeddedKt");
         jmethodID run = launcher ? (*env)->GetStaticMethodID(env, launcher, "runEmbedded", "(ILjava/lang/String;Ljava/lang/String;)V") : NULL;
         if (!run) {
