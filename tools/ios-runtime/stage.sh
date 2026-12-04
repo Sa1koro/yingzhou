@@ -38,6 +38,9 @@ GCC_PREPROCESSOR_DEFINITIONS = \$(inherited) YZ_EMBEDDED_JVM=1
 HEADER_SEARCH_PATHS = \$(inherited) "$boot/include" "$boot/include/darwin"
 OTHER_LDFLAGS = \$(inherited) $link $ffi -lc++ -lz -liconv -framework Security -framework CoreGraphics -Wl,-export_dynamic
 EXCLUDED_ARCHS[sdk=iphonesimulator*] = i386 x86_64
+// The JVM looks for the native halves of its class library in the main program only. A debug build would
+// otherwise keep the app's code, the JVM with it, in a library of its own (Runner.debug.dylib).
+ENABLE_DEBUG_DYLIB = NO
 EOF
     echo "wrote $out"
     ;;
