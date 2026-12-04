@@ -162,7 +162,7 @@ jobs:
         run: |
           du -sh "yingxia/build/apple-runtime/openjdk-mobile/build/$CONF/images/static-libs/lib" || true
           ls -lh "yingxia/build/apple-runtime/openjdk-mobile/build/$CONF/images/static-libs/lib/zero" || true
-          du -sh "yingxia/build/apple-runtime/openjdk-mobile/build/$CONF/jdk/modules" client/build/ios/iphonesimulator/Runner.app client/build/ios/iphonesimulator/Runner.app/engine || true
+          du -sh "yingxia/build/apple-runtime/openjdk-mobile/build/$CONF/jdk/modules" client/build/ios/iphonesimulator/Runner.app client/build/ios/iphonesimulator/Runner.app/engine client/build/ios/iphonesimulator/Runner.app/lib || true
 
       - name: Keep a picture of the app
         if: always()

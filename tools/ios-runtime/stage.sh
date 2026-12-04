@@ -8,8 +8,10 @@
 #       (ios/Runner/EmbeddedEngine.m) and linked with the JVM's static libraries. Without that file the app
 #       builds as before, without an engine of its own.
 #   tools/ios-runtime/stage.sh embed <yingxia checkout> <Runner.app> <folder of the engine's jars>
-#       copies what the JVM reads at run time into the built app (engine/lib: module classes, security settings,
+#       copies what the JVM reads at run time into the built app (lib: module classes, security settings,
 #       certificates, time zones) and the engine's jars (engine/host), and signs the app again for the simulator.
+#       The JVM looks for lib/modules beside the binary it is linked into before it reads any option, so its
+#       home is the app's lib folder and nowhere else.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 command="${1:-}"
@@ -43,7 +45,7 @@ EOF
     app="${3:?the built Runner.app}"
     jars="${4:?the folder with the engine jars}"
     test -d "$app" || { echo "no app at $app" >&2; exit 1; }
-    home="$app/engine/lib"
+    home="$app/lib"
     mkdir -p "$home/modules" "$home/lib/security" "$home/conf/security" "$app/engine/host"
     rsync -a --delete "$jdk/jdk/modules/" "$home/modules/"
     # The JVM build makes static libraries and classes, not a runtime image: the settings and the trust store
@@ -55,7 +57,7 @@ EOF
     rm -f "$app/engine/host/"*.jar
     cp "$jars"/*.jar "$app/engine/host/"
     codesign --force --sign - "$app"
-    echo "engine in $app: $(du -sh "$app/engine" | cut -f1) ($(ls "$app/engine/host" | wc -l | tr -d ' ') jars, $(ls "$home/modules" | wc -l | tr -d ' ') modules)"
+    echo "engine in $app: jars $(du -sh "$app/engine" | cut -f1), JVM home $(du -sh "$home" | cut -f1) ($(ls "$app/engine/host" | wc -l | tr -d ' ') jars, $(ls "$home/modules" | wc -l | tr -d ' ') modules)"
     ;;
   *)
     echo "usage: $0 flags <yingxia checkout> | embed <yingxia checkout> <Runner.app> <engine jars>" >&2

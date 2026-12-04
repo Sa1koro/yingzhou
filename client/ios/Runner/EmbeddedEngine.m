@@ -33,9 +33,10 @@ static NSString *engineLog = nil;
     }];
 }
 
-/// The JVM's files in the app: `engine/lib` is its home (the module classes, security settings, time zones) and
-/// `engine/host` holds the engine's jars.
-+ (NSString *)runtimeFolder { return [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"engine/lib"]; }
+/// The JVM's files in the app: `lib` is its home (the module classes, security settings, time zones) and
+/// `engine/host` holds the engine's jars. The home is not ours to place: before it reads any option, the JVM looks
+/// for `lib/modules` beside the binary it is linked into, and ends the process when that is not there.
++ (NSString *)runtimeFolder { return [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"lib"]; }
 + (NSString *)jarFolder { return [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"engine/host"]; }
 
 + (NSDictionary *)startOnPort:(int)port {
