@@ -1,0 +1,83 @@
+# The JVM that would run the engine and jar spiders on iPhone and iPad: OpenJDK Zero (an interpreter, no JIT,
+# nothing iOS forbids), built the way Yingxia builds it, with Yingxia's own scripts and patches. This job builds
+# it for the iOS simulator and starts Yingxia's small test app on one: the JVM boots and fetches a page over
+# HTTPS. Nothing of this is in the app yet.
+name: iOS runtime
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/ios-runtime]
+    paths: [.github/workflows/ios-runtime.yml]
+
+permissions:
+  contents: read
+
+env:
+  # jo32/tvbox-silicon (Yingxia, GPL-3.0-only): the commit engine/yx-host is copied from.
+  YINGXIA_REF: 1e6e290cfc92f037d5b9a3ec95d8489c6cabf290
+  TARGET: ios-simulator
+  CONF: ios-aarch64-zero-simulator
+
+jobs:
+  jvm-simulator:
+    name: OpenJDK Zero for the iOS simulator
+    # Apple silicon: the scripts build arm64 and use an arm64 boot JDK.
+    runs-on: macos-26
+    timeout-minutes: 180
+    steps:
+      - name: Yingxia's sources
+        uses: actions/checkout@v4
+        with:
+          repository: jo32/tvbox-silicon
+          ref: ${{ env.YINGXIA_REF }}
+          path: yingxia
+
+      - name: Tools
+        run: |
+          brew install autoconf
+          xcodebuild -version
+          echo "cores: $(sysctl -n hw.ncpu), $(sysctl -n machdep.cpu.brand_string)"
+
+      - name: Build the JVM (static libraries and module classes)
+        working-directory: yingxia
+        run: JOBS=$(sysctl -n hw.ncpu) Scripts/build-apple-jvm.sh "$TARGET"
+
+      - name: Build the test app
+        working-directory: yingxia
+        run: Scripts/test-apple-jvm.sh "$TARGET"
+
+      - name: Run it on a simulator
+        working-directory: yingxia
+        run: |
+          device=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          print(next(d["udid"] for runtime in sorted(devices, reverse=True) if "iOS" in runtime
+                     for d in devices[runtime] if d["name"].startswith("iPhone")))')
+          xcrun simctl boot "$device"
+          xcrun simctl bootstatus "$device" -b
+          xcrun simctl install "$device" "build/apple-runtime/RuntimeSpike-$TARGET.app"
+          xcrun simctl launch "$device" com.tvbox.yingxia.RuntimeSpike
+          data=$(xcrun simctl get_app_container "$device" com.tvbox.yingxia.RuntimeSpike data)
+          for _ in $(seq 1 150); do [ -f "$data/Library/Caches/result.txt" ] && break; sleep 2; done
+          echo "--- jvm.log"; tail -n 60 "$data/Library/Caches/jvm.log" || true
+          echo "--- result"; cat "$data/Library/Caches/result.txt"; echo
+          grep -q 'Hello from .*Zero.*HTTPS 200' "$data/Library/Caches/result.txt"
+
+      - name: Sizes
+        if: always()
+        working-directory: yingxia
+        run: |
+          du -sh "build/apple-runtime/openjdk-mobile/build/$CONF/images/static-libs/lib" || true
+          ls -lh "build/apple-runtime/openjdk-mobile/build/$CONF/images/static-libs/lib/zero" || true
+          du -sh "build/apple-runtime/openjdk-mobile/build/$CONF/jdk/modules" "build/apple-runtime/RuntimeSpike-$TARGET.app" || true
+
+      - name: Keep the static libraries
+        uses: actions/upload-artifact@v4
+        with:
+          name: openjdk-zero-ios-simulator
+          path: |
+            yingxia/build/apple-runtime/openjdk-mobile/build/${{ env.CONF }}/images/static-libs/lib
+            yingxia/build/apple-runtime/libffi-${{ env.TARGET }}-3.4.8/install
+          retention-days: 14
