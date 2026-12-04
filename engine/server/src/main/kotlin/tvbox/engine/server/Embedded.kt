@@ -10,7 +10,8 @@ import java.io.PrintStream
  * which the app reads when the engine does not come up. Does not return while the engine runs.
  */
 fun runEmbedded(port: Int, data: String, log: String) {
-    val out = PrintStream(FileOutputStream(File(log).apply { parentFile?.mkdirs() }, false), true, "UTF-8")
+    // Appended: the app has written how the start went so far.
+    val out = PrintStream(FileOutputStream(File(log).apply { parentFile?.mkdirs() }, true), true, "UTF-8")
     System.setOut(out)
     System.setErr(out)
     println(

@@ -128,8 +128,10 @@ jobs:
         working-directory: client
         run: |
           xcrun simctl install "$DEVICE" build/ios/iphonesimulator/Runner.app
-          xcrun simctl launch "$DEVICE" "$APP_ID"
           data=$(xcrun simctl get_app_container "$DEVICE" "$APP_ID" data)
+          mkdir -p "$data/tmp"
+          # What the app writes to its standard output and error (a JVM that gives up says why there).
+          xcrun simctl launch --stdout="$data/tmp/app-out.log" --stderr="$data/tmp/app-err.log" "$DEVICE" "$APP_ID"
           # The simulator shares this machine's loopback: the engine inside the app answers here too.
           for second in $(seq 1 120); do
             if curl -s -m 2 "http://127.0.0.1:9978/api/v1/info" > info.json && [ -s info.json ]; then echo "engine up after ${second}s"; break; fi
@@ -137,7 +139,10 @@ jobs:
           done
           echo "--- info"; cat info.json; echo
           echo "--- subscriptions"; curl -s -m 10 "http://127.0.0.1:9978/api/v1/subscriptions" | head -c 300; echo
-          echo "--- engine.log"; tail -n 60 "$data/Library/Caches/engine.log" || true
+          echo "--- engine.log"; tail -n 80 "$data/Library/Caches/engine.log" || true
+          echo "--- the app's standard output"; tail -n 40 "$data/tmp/app-out.log" || true
+          echo "--- the app's standard error"; tail -n 60 "$data/tmp/app-err.log" || true
+          echo "--- is the app running"; xcrun simctl spawn "$DEVICE" launchctl list | grep -i "$APP_ID" || echo "no"
           sleep 8
           xcrun simctl io "$DEVICE" screenshot "$RUNNER_TEMP/app.png" || true
           grep -q '"name":"tvbox-engine"' info.json
@@ -145,8 +150,12 @@ jobs:
       - name: What the app logged
         if: always()
         run: |
-          xcrun simctl spawn "$DEVICE" log show --last 5m --predicate 'process == "Runner"' --style compact 2>/dev/null | grep -iE "embedded engine|jvm|jni|flutter|error|exception|crash|signal" | tail -n 80 || true
-          ls ~/Library/Logs/DiagnosticReports 2>/dev/null | tail -n 5 || true
+          xcrun simctl spawn "$DEVICE" log show --last 6m --predicate 'process == "Runner"' --style compact 2>/dev/null | grep -iE "embedded engine|jvm|jni|flutter|error|exception|crash|signal" | tail -n 80 || true
+          echo "--- what the system said about the app"
+          xcrun simctl spawn "$DEVICE" log show --last 6m --predicate 'eventMessage CONTAINS[c] "tvboxClient"' --style compact 2>/dev/null | grep -iE "exit|terminat|crash|signal|kill|abort|jetsam|died" | tail -n 30 || true
+          echo "--- crash reports"
+          ls -la ~/Library/Logs/DiagnosticReports 2>/dev/null | tail -n 8 || true
+          for report in ~/Library/Logs/DiagnosticReports/Runner*; do [ -f "$report" ] && { echo "== $report"; head -c 6000 "$report"; echo; }; done || true
 
       - name: Sizes
         if: always()
