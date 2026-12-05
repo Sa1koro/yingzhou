@@ -1,8 +1,15 @@
 # The engine inside the iOS app. It runs in a JVM that is linked into the app: OpenJDK Zero (an interpreter, no
-# JIT, nothing iOS forbids), built the way Yingxia builds it, with Yingxia's own scripts and patches. This job
-# builds that JVM for the iOS simulator, checks it on its own (Yingxia's small test app boots it and fetches a
-# page over HTTPS), then builds this project's app with it, starts the app on a simulator and asks the engine
-# the app started for its info, from outside the app.
+# JIT, nothing iOS forbids), built the way Yingxia builds it, with Yingxia's own scripts and patches.
+#
+# - app-simulator builds that JVM for the iOS simulator, checks it on its own (Yingxia's small test app boots it
+#   and fetches a page over HTTPS), then builds this project's app with it, starts the app on a simulator and
+#   asks the engine the app started for its info, from outside the app.
+# - app-device builds the JVM and the app for a device and packs an unsigned .ipa (the artifact
+#   yingzhou-ios-unsigned-ipa). Nothing here can run it: whoever installs it signs it and tries it.
+#
+# Both put the JVM's classes into the app as one image file, as an app that gets signed needs them
+# (tools/ios-runtime/stage.sh); linking that image takes a JDK of the same sources for this Mac, which is built
+# once and kept.
 name: iOS runtime
 
 on:
@@ -22,17 +29,19 @@ permissions:
 env:
   # jo32/tvbox-silicon (Yingxia, GPL-3.0-only): the commit engine/yx-host is copied from.
   YINGXIA_REF: 1e6e290cfc92f037d5b9a3ec95d8489c6cabf290
-  TARGET: ios-simulator
-  CONF: ios-aarch64-zero-simulator
   SPIKE_ID: com.tvbox.yingxia.RuntimeSpike
   APP_ID: tvbox.next.tvboxClient
+  JDK_BUILDS: yingxia/build/apple-runtime/openjdk-mobile/build
 
 jobs:
   app-simulator:
     name: The app with its engine on the iOS simulator
     # Apple silicon: the scripts build arm64 and use an arm64 boot JDK.
     runs-on: macos-26
-    timeout-minutes: 180
+    timeout-minutes: 240
+    env:
+      TARGET: ios-simulator
+      CONF: ios-aarch64-zero-simulator
     steps:
       - name: This project
         uses: actions/checkout@v4
@@ -54,20 +63,33 @@ jobs:
           echo "cores: $(sysctl -n hw.ncpu), $(sysctl -n machdep.cpu.brand_string)"
 
       - name: The JVM from an earlier run
-        id: jvm
         uses: actions/cache@v4
         with:
           path: |
             yingxia/build/apple-runtime/boot-jdk
             yingxia/build/apple-runtime/libffi-${{ env.TARGET }}-3.4.8/install
-            yingxia/build/apple-runtime/openjdk-mobile/build/${{ env.CONF }}/images/static-libs
-            yingxia/build/apple-runtime/openjdk-mobile/build/${{ env.CONF }}/jdk/modules
-          key: apple-jvm-${{ env.TARGET }}-${{ env.YINGXIA_REF }}-${{ runner.os }}-${{ runner.arch }}
+            ${{ env.JDK_BUILDS }}/${{ env.CONF }}/images/static-libs
+            ${{ env.JDK_BUILDS }}/${{ env.CONF }}/jdk/modules
+            ${{ env.JDK_BUILDS }}/${{ env.CONF }}/spec.gmk
+          key: apple-jvm-v2-${{ env.TARGET }}-${{ env.YINGXIA_REF }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: The JDK for this Mac from an earlier run
+        uses: actions/cache@v4
+        with:
+          # Its packed image, or the JDK the build runs from: whichever stage.sh host-jdk made.
+          path: |
+            ${{ env.JDK_BUILDS }}/macosx-host/images/jdk
+            ${{ env.JDK_BUILDS }}/macosx-host/jdk
+          key: apple-host-jdk-v1-${{ env.YINGXIA_REF }}-${{ runner.os }}-${{ runner.arch }}
 
       - name: Build the JVM (static libraries and module classes)
-        if: steps.jvm.outputs.cache-hit != 'true'
-        working-directory: yingxia
-        run: JOBS=$(sysctl -n hw.ncpu) Scripts/build-apple-jvm.sh "$TARGET"
+        run: tools/ios-runtime/stage.sh jvm yingxia "$TARGET"
+
+      - name: Build the JDK for this Mac (for its jlink)
+        run: tools/ios-runtime/stage.sh host-jdk yingxia
+
+      - name: Link the classes into one image
+        run: tools/ios-runtime/stage.sh image yingxia "$TARGET"
 
       - name: A simulator
         run: |
@@ -117,11 +139,11 @@ jobs:
       - name: Build the app with the JVM linked in
         working-directory: client
         run: |
-          ../tools/ios-runtime/stage.sh flags ../yingxia
+          ../tools/ios-runtime/stage.sh flags ../yingxia "$TARGET"
           cat ios/Flutter/EmbeddedEngine.xcconfig
           flutter pub get --enforce-lockfile
           flutter build ios --simulator --debug --no-pub
-          ../tools/ios-runtime/stage.sh embed ../yingxia build/ios/iphonesimulator/Runner.app ../engine/server/build/install/tvbox-engine/lib
+          ../tools/ios-runtime/stage.sh embed ../yingxia "$TARGET" build/ios/iphonesimulator/Runner.app ../engine/server/build/install/tvbox-engine/lib
           du -sh build/ios/iphonesimulator/Runner.app
 
       - name: "The app starts its engine: asked from outside the app"
@@ -162,9 +184,9 @@ jobs:
       - name: Sizes
         if: always()
         run: |
-          du -sh "yingxia/build/apple-runtime/openjdk-mobile/build/$CONF/images/static-libs/lib" || true
-          ls -lh "yingxia/build/apple-runtime/openjdk-mobile/build/$CONF/images/static-libs/lib/zero" || true
-          du -sh "yingxia/build/apple-runtime/openjdk-mobile/build/$CONF/jdk/modules" client/build/ios/iphonesimulator/Runner.app client/build/ios/iphonesimulator/Runner.app/engine client/build/ios/iphonesimulator/Runner.app/lib || true
+          du -sh "$JDK_BUILDS/$CONF/images/static-libs/lib" || true
+          ls -lh "$JDK_BUILDS/$CONF/images/static-libs/lib/zero" || true
+          du -sh client/build/ios/iphonesimulator/Runner.app client/build/ios/iphonesimulator/Runner.app/engine client/build/ios/iphonesimulator/Runner.app/lib || true
 
       - name: Keep a picture of the app
         if: always()
@@ -173,4 +195,117 @@ jobs:
           name: app-on-simulator
           path: ${{ runner.temp }}/app.png
           if-no-files-found: ignore
+          retention-days: 14
+
+  app-device:
+    name: The app with its engine for a device (unsigned .ipa)
+    runs-on: macos-26
+    timeout-minutes: 240
+    env:
+      TARGET: ios
+      CONF: ios-aarch64-zero-release
+    steps:
+      - name: This project
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Yingxia's sources
+        uses: actions/checkout@v4
+        with:
+          repository: jo32/tvbox-silicon
+          ref: ${{ env.YINGXIA_REF }}
+          path: yingxia
+          persist-credentials: false
+
+      - name: Tools
+        run: |
+          brew install autoconf
+          xcodebuild -version
+          echo "cores: $(sysctl -n hw.ncpu), $(sysctl -n machdep.cpu.brand_string)"
+
+      - name: The JVM from an earlier run
+        uses: actions/cache@v4
+        with:
+          path: |
+            yingxia/build/apple-runtime/boot-jdk
+            yingxia/build/apple-runtime/libffi-${{ env.TARGET }}-3.4.8/install
+            ${{ env.JDK_BUILDS }}/${{ env.CONF }}/images/static-libs
+            ${{ env.JDK_BUILDS }}/${{ env.CONF }}/jdk/modules
+            ${{ env.JDK_BUILDS }}/${{ env.CONF }}/spec.gmk
+          key: apple-jvm-v2-${{ env.TARGET }}-${{ env.YINGXIA_REF }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: The JDK for this Mac from an earlier run
+        uses: actions/cache@v4
+        with:
+          # Its packed image, or the JDK the build runs from: whichever stage.sh host-jdk made.
+          path: |
+            ${{ env.JDK_BUILDS }}/macosx-host/images/jdk
+            ${{ env.JDK_BUILDS }}/macosx-host/jdk
+          key: apple-host-jdk-v1-${{ env.YINGXIA_REF }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Build the JVM (static libraries and module classes)
+        run: tools/ios-runtime/stage.sh jvm yingxia "$TARGET"
+
+      - name: Build the JDK for this Mac (for its jlink)
+        run: tools/ios-runtime/stage.sh host-jdk yingxia
+
+      - name: Link the classes into one image
+        run: tools/ios-runtime/stage.sh image yingxia "$TARGET"
+
+      - name: Java for building the engine
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Build the engine
+        working-directory: engine
+        run: ./gradlew :server:installDist --console=plain -q
+
+      - name: Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.50.0
+          cache: true
+
+      - name: Build the app with the JVM linked in
+        working-directory: client
+        run: |
+          ../tools/ios-runtime/stage.sh flags ../yingxia "$TARGET"
+          cat ios/Flutter/EmbeddedEngine.xcconfig
+          flutter pub get --enforce-lockfile
+          flutter build ios --release --no-codesign --no-pub
+          ../tools/ios-runtime/stage.sh embed ../yingxia "$TARGET" build/ios/iphoneos/Runner.app ../engine/server/build/install/tvbox-engine/lib
+
+      - name: What was built
+        working-directory: client
+        run: |
+          app=build/ios/iphoneos/Runner.app
+          du -sh "$app" "$app/Runner" "$app/lib" "$app/engine" "$app/Frameworks" || true
+          lipo -info "$app/Runner"
+          plutil -p "$app/Info.plist" | grep -E "MinimumOSVersion|CFBundleIdentifier|CFBundleShortVersionString|CFBundleVersion\b" || true
+          echo "--- linked against"; otool -L "$app/Runner" | head -n 40
+          echo "--- names the JVM finds by: $(nm -gU "$app/Runner" | grep -c ' _Java_') Java_*, JNI_CreateJavaVM $(nm -gU "$app/Runner" | grep -c ' _JNI_CreateJavaVM$')"
+          # A tool that signs the app takes a file that begins with CAFEBABE for a program of several architectures.
+          echo "--- files that begin with CAFEBABE: $(find "$app" -type f -exec sh -c 'head -c 4 "$1" | xxd -p' _ {} \; | grep -c '^cafebabe$' || true)"
+          echo "--- build settings"; (cd ios && xcodebuild -workspace Runner.xcworkspace -scheme Runner -configuration Release -sdk iphoneos -showBuildSettings 2>/dev/null | grep -E "^ +(OTHER_LDFLAGS|IPHONEOS_DEPLOYMENT_TARGET|STRIP_STYLE|ENABLE_DEBUG_DYLIB|DEAD_CODE_STRIPPING|ARCHS) =" | cut -c1-600) || true
+          test "$(nm -gU "$app/Runner" | grep -c ' _JNI_CreateJavaVM$')" = 1
+          test -f "$app/lib/lib/modules"
+
+      - name: Pack the .ipa
+        working-directory: client
+        run: |
+          mkdir -p "$RUNNER_TEMP/ipa"
+          ../tools/ios-runtime/stage.sh ipa build/ios/iphoneos/Runner.app "$RUNNER_TEMP/ipa/yingzhou-ios-unsigned.ipa"
+          unzip -l "$RUNNER_TEMP/ipa/yingzhou-ios-unsigned.ipa" | tail -n 1
+
+      - name: Keep the .ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: yingzhou-ios-unsigned-ipa
+          path: ${{ runner.temp }}/ipa/yingzhou-ios-unsigned.ipa
+          if-no-files-found: error
+          compression-level: 0
           retention-days: 14

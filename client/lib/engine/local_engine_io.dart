@@ -17,38 +17,78 @@ LocalEngine? createLocalEngine() => Platform.isWindows || Platform.isMacOS || Pl
 /// `yingzhou/engine` channel starts it. It lives as long as the app. An app built without that JVM answers that it
 /// has no engine, and the user connects to one on another device as before.
 class IosEngine implements LocalEngine {
-  IosEngine({MethodChannel? channel}) : _channel = channel ?? const MethodChannel('yingzhou/engine');
+  /// [listening] says whether something accepts connections on a port of this device (tests swap it); [patience]
+  /// is how long the engine gets to come up.
+  IosEngine({MethodChannel? channel, Future<bool> Function(int port)? listening, this.patience = const Duration(seconds: 120)})
+    : _channel = channel ?? const MethodChannel('yingzhou/engine'),
+      _listening = listening ?? _accepts;
 
   final MethodChannel _channel;
+  final Future<bool> Function(int port) _listening;
+  final Duration patience;
   final _notes = <String>[];
   String? _log;
 
-  /// What the engine printed last (its log file), after anything that kept it from starting.
+  /// What kept the engine from starting, in full (the app shows the last entry); without that, the last lines the
+  /// engine printed (its log file).
   @override
-  List<String> get recentOutput {
+  List<String> get recentOutput => _notes.isNotEmpty ? List.unmodifiable(_notes) : _logTail(20);
+
+  List<String> _logTail(int count) {
     final log = _log;
-    if (log == null) return List.unmodifiable(_notes);
+    if (log == null) return const [];
     try {
       final lines = File(log).readAsLinesSync();
-      return [..._notes, ...lines.skip(lines.length > 20 ? lines.length - 20 : 0)];
+      return lines.sublist(lines.length > count ? lines.length - count : 0);
     } on FileSystemException {
-      return List.unmodifiable(_notes);
+      return const [];
     }
   }
 
+  /// Asks the app to start its JVM, then waits for the engine to listen: the JVM here is an interpreter, and on a
+  /// phone the engine takes its time. False when the app has no engine, when the last start ended the app (the
+  /// app then shows what was recorded instead of trying again), or when the engine gives up or does not come up.
   @override
   Future<bool> start(int port) async {
     try {
       final answer = await _channel.invokeMapMethod<String, Object?>('start', {'port': port});
       _log = answer?['log'] as String?;
-      if (answer?['started'] == true) return true;
-      _notes.add(answer?['reason'] as String? ?? '内置引擎没有启动');
+      if (answer?['started'] != true) {
+        _notes.add(answer?['reason'] as String? ?? '内置引擎没有启动');
+        return false;
+      }
     } on PlatformException catch (e) {
       _notes.add(e.message ?? e.code);
+      return false;
     } on MissingPluginException {
       _notes.add('这个安装包没有内置引擎');
+      return false;
     }
+    final waited = Stopwatch()..start();
+    while (waited.elapsed < patience) {
+      if (await _listening(port)) return true;
+      // What the launcher writes when the JVM or the engine has ended (EmbeddedEngine.m).
+      final tail = _logTail(12);
+      if (tail.any((l) => l.contains('JNI_CreateJavaVM returned') || l.contains('not on the class path') || l.contains('the engine ended'))) {
+        _notes.add('内置引擎没有起来。记录的最后几行：\n${tail.join('\n')}');
+        return false;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+    }
+    _notes.add('内置引擎在 ${patience.inSeconds} 秒内没有起来。记录的最后几行：\n${_logTail(12).join('\n')}');
     return false;
+  }
+
+  static Future<bool> _accepts(int port) async {
+    try {
+      final socket = await Socket.connect(InternetAddress.loopbackIPv4, port, timeout: const Duration(seconds: 1));
+      socket.destroy();
+      return true;
+    } on SocketException {
+      return false;
+    } on TimeoutException {
+      return false;
+    }
   }
 
   @override

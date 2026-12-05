@@ -4,12 +4,15 @@
 // and headers. Without it this file is only the channel that says there is no engine.
 #if YZ_EMBEDDED_JVM
 #include <jni.h>
+#include <os/proc.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
-static void runEngine(int port, NSString *data, NSString *log, NSString *classpath, NSString *runtime);
+#include <sys/mman.h>
+static void runEngine(int port, NSString *data, NSString *log, NSString *classpath, NSString *runtime, unsigned long long heap);
 static void mark(const char *format, ...) __attribute__((format(printf, 1, 2)));
+static unsigned long long fittedHeap(void);
 /// The engine's log, as a C path for the JVM's own output; set before the JVM's thread starts.
 static const char *engineLogPath = NULL;
 #endif
@@ -19,6 +22,8 @@ static const char *engineLogPath = NULL;
 #if YZ_EMBEDDED_JVM
 /// Where the engine prints to, once it has been started.
 static NSString *engineLog = nil;
+/// Why this run of the app does not start the engine, once that has been said.
+static NSString *engineRefusal = nil;
 #endif
 
 + (void)registerWithMessenger:(NSObject<FlutterBinaryMessenger> *)messenger {
@@ -34,16 +39,60 @@ static NSString *engineLog = nil;
     }];
 }
 
-/// The JVM's files in the app: `lib` is its home (the module classes, security settings, time zones) and
-/// `engine/host` holds the engine's jars. The home is not ours to place: before it reads any option, the JVM looks
-/// for `lib/modules` beside the binary it is linked into, and ends the process when that is not there.
+/// The JVM's files in the app: `lib` is its home (the classes, security settings, time zones) and `engine/host`
+/// holds the engine's jars. The home is not ours to place: before it reads any option, the JVM looks for its
+/// classes in `lib` beside the program it is linked into, and ends the process when they are not there.
 + (NSString *)runtimeFolder { return [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"lib"]; }
 + (NSString *)jarFolder { return [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"engine/host"]; }
+
+#if YZ_EMBEDDED_JVM
+/// The last lines of a text file, each cut to a length that fits a phone's screen.
++ (NSString *)tailOf:(NSString *)path lines:(NSUInteger)wanted {
+    NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
+    if (text.length == 0) return @"";
+    NSMutableArray<NSString *> *kept = [NSMutableArray array];
+    for (NSString *line in [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+        if (line.length > 0) [kept addObject:line.length > 200 ? [[line substringToIndex:200] stringByAppendingString:@"…"] : line];
+    }
+    NSUInteger from = kept.count > wanted ? kept.count - wanted : 0;
+    return [[kept subarrayWithRange:NSMakeRange(from, kept.count - from)] componentsJoinedByString:@"\n"];
+}
+
+/// What a JVM that gave up wrote about it: the head of its newest error report in the temporary folder, which
+/// names the error. The reports are removed: each belongs to one start.
++ (NSString *)jvmErrorReport {
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSString *folder = NSTemporaryDirectory();
+    NSString *newest = nil;
+    NSDate *newestDate = nil;
+    for (NSString *file in [files contentsOfDirectoryAtPath:folder error:NULL]) {
+        if (![file hasPrefix:@"hs_err_pid"]) continue;
+        NSString *path = [folder stringByAppendingPathComponent:file];
+        NSDate *date = [files attributesOfItemAtPath:path error:NULL][NSFileModificationDate];
+        if (!newest || (date && (!newestDate || [date compare:newestDate] == NSOrderedDescending))) { newest = path; newestDate = date; }
+    }
+    if (!newest) return @"";
+    NSString *text = [NSString stringWithContentsOfFile:newest encoding:NSUTF8StringEncoding error:NULL] ?: @"";
+    NSMutableArray<NSString *> *head = [NSMutableArray array];
+    for (NSString *line in [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+        // "#  Internal Error (file:line)", "#  SIGSEGV (0xb) at pc=…", "#  Error: …", "# Java VM: …"
+        if ([line hasPrefix:@"#  "] || [line hasPrefix:@"# Java VM"] || [line hasPrefix:@"Current thread"]) {
+            [head addObject:line.length > 200 ? [line substringToIndex:200] : line];
+        }
+        if (head.count >= 8) break;
+    }
+    for (NSString *file in [files contentsOfDirectoryAtPath:folder error:NULL]) {
+        if ([file hasPrefix:@"hs_err_pid"]) [files removeItemAtPath:[folder stringByAppendingPathComponent:file] error:NULL];
+    }
+    return [head componentsJoinedByString:@"\n"];
+}
+#endif
 
 + (NSDictionary *)startOnPort:(int)port {
 #if YZ_EMBEDDED_JVM
     @synchronized (self) {
         if (engineLog) return @{@"started": @YES, @"log": engineLog};
+        if (engineRefusal) return @{@"started": @NO, @"reason": engineRefusal};
         NSFileManager *files = NSFileManager.defaultManager;
         NSString *runtime = [self runtimeFolder];
         NSString *jarFolder = [self jarFolder];
@@ -51,8 +100,11 @@ static NSString *engineLog = nil;
         for (NSString *file in [[files contentsOfDirectoryAtPath:jarFolder error:NULL] sortedArrayUsingSelector:@selector(compare:)]) {
             if ([file.pathExtension isEqualToString:@"jar"]) [jars addObject:[jarFolder stringByAppendingPathComponent:file]];
         }
-        if (jars.count == 0 || ![files fileExistsAtPath:[runtime stringByAppendingPathComponent:@"modules/java.base"]]) {
-            NSLog(@"embedded engine: files missing in the app (%d jars in engine/host)", (int)jars.count);
+        // The classes come as one image (lib/lib/modules) or, in a build for the simulator, as folders.
+        BOOL classes = [files fileExistsAtPath:[runtime stringByAppendingPathComponent:@"lib/modules"]]
+            || [files fileExistsAtPath:[runtime stringByAppendingPathComponent:@"modules/java.base"]];
+        if (jars.count == 0 || !classes) {
+            NSLog(@"embedded engine: files missing in the app (%d jars in engine/host, classes %d)", (int)jars.count, (int)classes);
             return @{@"started": @NO, @"reason": @"这个安装包里的引擎文件不完整"};
         }
         NSString *support = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
@@ -61,13 +113,37 @@ static NSString *engineLog = nil;
         NSString *log = [caches stringByAppendingPathComponent:@"engine.log"];
         [files createDirectoryAtPath:data withIntermediateDirectories:YES attributes:nil error:NULL];
         [files createDirectoryAtPath:caches withIntermediateDirectories:YES attributes:nil error:NULL];
+
+        // A JVM that gives up ends the whole app, and on a phone nobody sees why. When the last start got as far
+        // as creating the JVM and the engine never listened, this run shows what was written then instead of
+        // trying again; the run after it tries again.
+        NSString *before = [NSString stringWithContentsOfFile:log encoding:NSUTF8StringEncoding error:NULL] ?: @"";
+        if ([before containsString:@"[app] creating the JVM"] && ![before containsString:@"tvbox-engine listening on "]) {
+            NSString *report = [self jvmErrorReport];
+            NSString *record = [self tailOf:log lines:10];
+            [files removeItemAtPath:[caches stringByAppendingPathComponent:@"engine.failed.log"] error:NULL];
+            [files moveItemAtPath:log toPath:[caches stringByAppendingPathComponent:@"engine.failed.log"] error:NULL];
+            engineRefusal = [NSString stringWithFormat:@"上次启动内置引擎时应用中途退出了，这次先不启动它。\n把下面的记录截图发给开发者；完全退出应用再打开，会重新尝试。\n\n%@%@%@",
+                             record, report.length > 0 ? @"\n\n" : @"", report];
+            NSLog(@"embedded engine: not started, the last start did not finish");
+            return @{@"started": @NO, @"reason": engineRefusal};
+        }
         [files removeItemAtPath:log error:NULL];
+        [self jvmErrorReport];
+
         engineLog = log;
         engineLogPath = strdup(log.fileSystemRepresentation);
-        mark("start asked: port %d, %d jars", port, (int)jars.count);
+        mark("start asked: port %d, %d jars, iOS %s", port, (int)jars.count, NSProcessInfo.processInfo.operatingSystemVersionString.UTF8String);
+        unsigned long long heap = fittedHeap();
+        if (heap == 0) {
+            mark("not started: no room in the address space for the Java heap");
+            engineLog = nil;
+            engineRefusal = @"内置引擎没有启动：这台设备给应用的地址空间不够放下 Java 堆。";
+            return @{@"started": @NO, @"reason": engineRefusal};
+        }
         NSString *classpath = [jars componentsJoinedByString:@":"];
         // The JVM wants a deep stack for its first thread, and that thread stays in the engine's main for good.
-        NSThread *thread = [[NSThread alloc] initWithBlock:^{ runEngine(port, data, log, classpath, runtime); }];
+        NSThread *thread = [[NSThread alloc] initWithBlock:^{ runEngine(port, data, log, classpath, runtime, heap); }];
         thread.name = @"embedded-engine";
         thread.stackSize = 8 * 1024 * 1024;
         [thread start];
@@ -103,6 +179,44 @@ static jint JNICALL jvmPrint(FILE *stream, const char *format, va_list arguments
     jint written = vfprintf(file, format, arguments);
     fclose(file);
     return written;
+}
+
+/// How much heap to offer the JVM, in megabytes: a third of what iOS still lets this app use, within 256 to 768.
+/// (Yingxia's apps size theirs the same way; a simulator reports no limit, so a share of the Mac's memory.)
+static unsigned long long wantedHeap(void) {
+    unsigned long long available = 0;
+#if !TARGET_OS_SIMULATOR
+    if (@available(iOS 13.0, *)) available = os_proc_available_memory();
+#endif
+    if (available == 0) available = NSProcessInfo.processInfo.physicalMemory / 4;
+    unsigned long long megabytes = available / 3 / (1024 * 1024);
+    if (megabytes < 256) megabytes = 256;
+    if (megabytes > 768) megabytes = 768;
+    return megabytes;
+}
+
+/// The JVM reserves address space for its whole heap, and then for 128 MB of class data, when it starts, and ends
+/// the app when it cannot. So the room is tried first, and the heap made smaller until it fits; 0 when nothing does.
+static bool heapFits(unsigned long long megabytes) {
+    size_t heap = (size_t)megabytes << 20, classes = (size_t)128 << 20;
+    void *heapSpace = mmap(NULL, heap, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (heapSpace == MAP_FAILED) return false;
+    void *classSpace = mmap(NULL, classes, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    munmap(heapSpace, heap);
+    if (classSpace == MAP_FAILED) return false;
+    munmap(classSpace, classes);
+    return true;
+}
+
+static unsigned long long fittedHeap(void) {
+    unsigned long long wanted = wantedHeap();
+    for (unsigned long long megabytes = wanted; megabytes >= 64; megabytes -= 64) {
+        if (heapFits(megabytes)) {
+            mark("Java heap up to %llu MB (wanted %llu MB)", megabytes, wanted);
+            return megabytes;
+        }
+    }
+    return 0;
 }
 
 /// How many of each signal came in that the JVM would have died of (see quietSignals).
@@ -149,17 +263,21 @@ static void JNICALL jvmAbort(void) {
     markSignals("at the abort");
 }
 
-static void runEngine(int port, NSString *data, NSString *log, NSString *classpath, NSString *runtime) {
+static void runEngine(int port, NSString *data, NSString *log, NSString *classpath, NSString *runtime, unsigned long long heap) {
     @autoreleasepool {
         NSArray<NSString *> *arguments = @[
-            // As Yingxia's apps start this JVM: one collector, -Xrs and no attach listener (the JVM is a guest in
-            // this process), a deep stack for the interpreter. Classes converted from dex are not verified, as on
-            // the desktop.
-            @"-Xmx512m", @"-Xms32m", @"-Xss2m", @"-XX:CompressedClassSpaceSize=128m", @"-XX:+UseSerialGC",
+            // As Yingxia's apps start this JVM: one collector that gives memory back to iOS after a burst, class
+            // data in 128 MB of address space (a phone may not have the default 1 GB in one piece), -Xrs and no
+            // attach listener (the JVM is a guest in this process), a deep stack for the interpreter.
+            [NSString stringWithFormat:@"-Xmx%llum", heap], @"-Xms32m", @"-Xss2m", @"-XX:CompressedClassSpaceSize=128m",
+            @"-XX:+UseSerialGC", @"-XX:MinHeapFreeRatio=10", @"-XX:MaxHeapFreeRatio=30",
             @"-XX:+DisableAttachMechanism", @"-Xrs",
             // Signals that are handled when the JVM starts stay as they are (quietSignals).
             @"-XX:+AllowUserSignalHandlers",
+            // Classes converted from dex are not verified, as on the desktop.
             @"-XX:+UnlockDiagnosticVMOptions", @"-XX:-BytecodeVerificationRemote",
+            @"-Dstdout.encoding=UTF-8", @"-Dstderr.encoding=UTF-8",
+            [@"-Duser.timezone=" stringByAppendingString:NSTimeZone.localTimeZone.name],
             [@"-Djava.home=" stringByAppendingString:runtime],
             [@"-Djava.class.path=" stringByAppendingString:classpath],
             [@"-Djava.io.tmpdir=" stringByAppendingString:NSTemporaryDirectory()],
